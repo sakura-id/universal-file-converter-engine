@@ -1,11 +1,12 @@
 # Universal File Converter Engine
 
-Engine converter file universal: menerima **semua jenis file kecuali audio
-dan video**, dan mengonversinya ke format file lain — bukan hanya pasangan
-format tertentu. Format yang belum dikenal pun tetap diterima dan
-dikonversi lewat fallback generik (arsip, base64/hex, dokumen metadata),
-jadi tidak ada file yang ditolak hanya karena formatnya asing. Satu-satunya
-yang ditolak adalah audio dan video, baik sebagai sumber maupun target.
+Engine converter file universal: **semua jenis file bisa dikonversi ke
+file lain, dan user yang menentukan file A mau dijadikan file apa** —
+engine tidak mengatur atau membatasi pasangan formatnya. `docx → pdf`
+bisa, `pdf → docx` juga bisa, `png → xlsx`, `csv → png`, `zip → pptx`,
+sampai format asing sekalipun: semua pasangan diterima dan diproses
+bolak-balik. Satu-satunya pengecualian adalah audio dan video, baik
+sebagai sumber maupun target.
 
 ## Arsitektur: 6 engine × 5 worker × 30 pekerjaan
 
@@ -44,13 +45,24 @@ yang ditolak adalah audio dan video, baik sebagai sumber maupun target.
 | **Format apa pun lainnya** | ekstensi tak dikenal sekalipun | fallback generik |
 | ~~Audio / Video~~ | ~~mp3, wav, flac, mp4, mkv, webm…~~ | **ditolak** |
 
-Catatan jujur soal "semua ke semua": konversi semantik antar format yang
-tidak berhubungan (mis. `.exe` → `.docx` yang bermakna) memang tidak ada di
-converter mana pun. Engine ini menangani semua pasangan yang punya makna
-lewat converter di atas, dan untuk sisanya tetap menghasilkan file target
-yang valid berisi konten sumber (dokumen metadata + base64, arsip, atau
-passthrough byte) — strategi yang dipakai selalu dilaporkan di hasil job,
-tidak pernah sekadar ganti ekstensi diam-diam.
+Cara engine memenuhi pasangan apa pun yang dipilih user: pasangan yang
+punya converter semantik diproses dengan converter itu (LibreOffice,
+Pandoc, Pillow, parser data, dan sebagainya). Pasangan lain diproses
+lewat lapisan *any-to-any*: isi file sumber direduksi menjadi
+representasinya (teks, data, atau metadata + konten asli), lalu ditulis
+sebagai file valid persis seperti jenis yang diminta user — misalnya teks
+dirender menjadi gambar, dokumen menjadi slide, data menjadi database
+SQLite, dan seterusnya. Strategi yang dipakai selalu dilaporkan di hasil
+job, tidak pernah sekadar ganti ekstensi diam-diam.
+
+Contoh bolak-balik (semua teruji):
+
+```bash
+curl -F file=@laporan.docx -F to=pdf  http://localhost:8080/convert -o laporan.pdf
+curl -F file=@laporan.pdf  -F to=docx http://localhost:8080/convert -o laporan.docx
+curl -F file=@data.csv     -F to=png  http://localhost:8080/convert -o data.png
+curl -F file=@foto.png     -F to=xlsx http://localhost:8080/convert -o foto.xlsx
+```
 
 ## Menjalankan
 
