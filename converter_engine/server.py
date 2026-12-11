@@ -15,7 +15,7 @@ Uploads are accepted either as multipart/form-data (fields: ``file`` and
 ``to``) or as a raw body with query parameters
 (``POST /convert?filename=report.docx&to=pdf``).
 
-When all 180 job slots (6 engines x 30) are busy, further requests wait in
+When all 600 job slots (6 engines x 5 workers x 20) are busy, further requests wait in
 the FIFO queue automatically -- for /convert the HTTP request simply takes
 longer, for /jobs the job reports status "queued" with its position.
 """
@@ -47,6 +47,10 @@ from .formats import (
 DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "100")) * 1024 * 1024
 API_KEY = os.environ.get("API_KEY", "")
+# The converter UI is a separate web app calling this engine via API,
+# so CORS is configurable (comma-separated origins, or *).
+CORS_ALLOW_ORIGIN = os.environ.get("CORS_ALLOW_ORIGIN", "*")
+JOB_TTL_HOURS = float(os.environ.get("JOB_TTL_HOURS", "24"))
 
 
 class ConverterService:
@@ -56,10 +60,15 @@ class ConverterService:
         self.data_dir = Path(data_dir)
         self.jobs_dir = self.data_dir / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        workers = int(os.environ.get("WORKERS_PER_ENGINE", "5"))
+        jobs_per_worker = int(os.environ.get("JOBS_PER_WORKER", "20"))
+        jobs_per_engine_env = os.environ.get("JOBS_PER_ENGINE")
         self.pool = EnginePool(
             engine_count=int(os.environ.get("ENGINE_COUNT", "6")),
-            workers_per_engine=int(os.environ.get("WORKERS_PER_ENGINE", "5")),
-            jobs_per_engine=int(os.environ.get("JOBS_PER_ENGINE", "30")),
+            workers_per_engine=workers,
+            jobs_per_engine=(int(jobs_per_engine_env)
+                             if jobs_per_engine_env else None),
+            jobs_per_worker=jobs_per_worker,
         )
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -70,7 +79,20 @@ class ConverterService:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
+    def _cleanup_old_jobs(self) -> None:
+        import shutil
+        import time
+
+        cutoff = time.time() - JOB_TTL_HOURS * 3600
+        try:
+            for entry in self.jobs_dir.iterdir():
+                if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
     def submit(self, filename: str, content: bytes, target_ext: str, wait: bool):
+        self._cleanup_old_jobs()
         safe_name = Path(filename).name or "upload"
         job_dir = self.jobs_dir / uuid.uuid4().hex[:16]
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -130,9 +152,30 @@ def make_handler(service: ConverterService):
             print(f"{self.address_string()} - {format % args}")
 
         # -- helpers -------------------------------------------------------
+        def _cors_headers(self) -> None:
+            origin = self.headers.get("Origin", "")
+            allowed = [o.strip() for o in CORS_ALLOW_ORIGIN.split(",")]
+            if "*" in allowed:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            elif origin and origin in allowed:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, X-API-Key")
+            self.send_header("Access-Control-Expose-Headers",
+                             "Content-Disposition")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _send_json(self, payload: dict, status: int = 200) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
+            self._cors_headers()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -141,6 +184,7 @@ def make_handler(service: ConverterService):
         def _send_file(self, path: Path, download_name: str, ext: str) -> None:
             data = path.read_bytes()
             self.send_response(200)
+            self._cors_headers()
             self.send_header("Content-Type", mime_of(ext))
             self.send_header(
                 "Content-Disposition",
@@ -167,6 +211,7 @@ def make_handler(service: ConverterService):
                     "engines": stats["engines"],
                     "workers_per_engine": stats["workers_per_engine"],
                     "jobs_per_engine": stats["jobs_per_engine"],
+                    "jobs_per_worker": stats["jobs_per_worker"],
                     "total_concurrency": stats["total_concurrency"],
                     "active": stats["active"],
                     "queued": stats["queued"],

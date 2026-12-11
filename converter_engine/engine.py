@@ -2,9 +2,9 @@
 
 Topology (the required default):
 
-    6 engines  x  5 workers per engine  x  6 concurrent jobs per worker
-    = 30 concurrent jobs per engine
-    = 180 concurrent jobs in total
+    6 engines  x  5 workers per engine  x  20 concurrent jobs per worker
+    = 100 concurrent jobs per engine
+    = 600 concurrent jobs in total
 
 Any job submitted beyond that capacity waits in a FIFO queue and is picked
 up automatically by the next free worker slot -- callers never need to
@@ -26,10 +26,9 @@ from .converters import ConversionError, convert_file
 
 ENGINE_COUNT = 6
 WORKERS_PER_ENGINE = 5
-JOBS_PER_ENGINE = 30
-# 30 jobs per engine spread over its 5 workers.
-JOBS_PER_WORKER = JOBS_PER_ENGINE // WORKERS_PER_ENGINE  # 6
-TOTAL_CONCURRENCY = ENGINE_COUNT * JOBS_PER_ENGINE  # 180
+JOBS_PER_WORKER = 20
+JOBS_PER_ENGINE = WORKERS_PER_ENGINE * JOBS_PER_WORKER  # 100
+TOTAL_CONCURRENCY = ENGINE_COUNT * JOBS_PER_ENGINE  # 600
 
 
 @dataclass
@@ -111,15 +110,19 @@ ConvertFn = Callable[[Path, Path, str], dict[str, Any]]
 
 
 class EnginePool:
-    """6 engines, 5 workers each, 30 concurrent jobs per engine, FIFO queue."""
+    """6 engines, 5 workers each, 20 concurrent jobs per worker
+    (100 per engine, 600 total), FIFO queue for the overflow."""
 
     def __init__(
         self,
         engine_count: int = ENGINE_COUNT,
         workers_per_engine: int = WORKERS_PER_ENGINE,
-        jobs_per_engine: int = JOBS_PER_ENGINE,
+        jobs_per_engine: int | None = None,
+        jobs_per_worker: int = JOBS_PER_WORKER,
         convert_fn: ConvertFn = convert_file,
     ) -> None:
+        if jobs_per_engine is None:
+            jobs_per_engine = workers_per_engine * jobs_per_worker
         if jobs_per_engine % workers_per_engine:
             raise ValueError("jobs_per_engine must divide evenly over workers_per_engine")
         self.engine_count = engine_count

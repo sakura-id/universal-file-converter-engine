@@ -96,8 +96,30 @@ def _write_text(path: Path, text: str) -> None:
     _write_bytes(path, text.encode("utf-8"))
 
 
+import os as _os
+import threading as _threading
+
+# 600 job slots accept work concurrently, but heavyweight external
+# processes (LibreOffice especially) are bounded so a burst of office
+# documents cannot exhaust RAM/CPU and take the whole engine down.
+# Lightweight conversions still run at full 600-way concurrency; heavy
+# ones queue briefly inside their job instead of crashing the machine.
+_EXTERNAL_SEMAPHORES = {
+    "soffice": _threading.BoundedSemaphore(
+        int(_os.environ.get("LIBREOFFICE_CONCURRENCY", "8"))),
+    "libreoffice": _threading.BoundedSemaphore(
+        int(_os.environ.get("LIBREOFFICE_CONCURRENCY", "8"))),
+    "pandoc": _threading.BoundedSemaphore(
+        int(_os.environ.get("PANDOC_CONCURRENCY", "16"))),
+}
+
+
 def _run(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    semaphore = _EXTERNAL_SEMAPHORES.get(Path(cmd[0]).name)
+    if semaphore is None:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    with semaphore:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 def _result(strategy: str, src_ext: str, dst_ext: str, dst: Path) -> dict[str, Any]:
@@ -1524,7 +1546,7 @@ def _convert_libreoffice(src: Path, src_ext: str, dst: Path, dst_ext: str) -> di
         return None
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        # A private profile per job: 180 concurrent jobs must not fight over
+        # A private profile per job: 600 concurrent jobs must not fight over
         # LibreOffice's single-instance profile lock.
         profile = tmp_path / "profile"
         proc = _run([

@@ -1,4 +1,4 @@
-"""Universal file converter engine: 6 engines x 5 workers, 30 jobs each.
+"""Universal file converter engine: 6 engines x 5 workers x 20 jobs per worker (600 concurrent).
 
 Converts files of every kind except audio and video.
 """
