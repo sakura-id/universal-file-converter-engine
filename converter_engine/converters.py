@@ -247,7 +247,7 @@ def _convert_archive_source(src: Path, src_ext: str, dst: Path, dst_ext: str) ->
 
     with tempfile.TemporaryDirectory() as tmp:
         extracted = _extract_archive(src, src_ext, Path(tmp))
-        if dst_ext in ARCHIVE_EXTENSIONS or dst_ext in _TAR_MODES:
+        if (dst_ext in ARCHIVE_EXTENSIONS or dst_ext in _TAR_MODES) and dst_ext != "epub":
             base = Path(tmp)
             _write_archive(
                 [(p, str(p.relative_to(base))) for p in extracted], dst, dst_ext
@@ -256,10 +256,15 @@ def _convert_archive_source(src: Path, src_ext: str, dst: Path, dst_ext: str) ->
         if len(extracted) == 1:
             inner = extracted[0]
             return convert_file(inner, dst, dst_ext)
-        raise ConversionError(
-            f"Archive contains {len(extracted)} files; convert it to an archive "
-            "format or to txt/json for a listing"
+        # Multi-file archive -> any user-chosen target: convert the member
+        # listing (the user decides the target, the engine follows).
+        listing = Path(tmp) / "listing.txt"
+        listing.write_text(
+            src.name + "\n\n" + "\n".join(
+                str(p.relative_to(Path(tmp))) for p in extracted) + "\n",
+            encoding="utf-8",
         )
+        return convert_file(listing, dst, dst_ext)
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +483,9 @@ def _xml_tag(key: Any) -> str:
 # ---------------------------------------------------------------------------
 
 def _zip_xml_text(path: Path, members: list[str]) -> str:
-    texts: list[str] = []
+    """Text from OOXML (docx/pptx: a:t runs) and ODF (odt/odp: text:p)."""
+    paragraphs: list[str] = []
+    runs: list[str] = []
     with zipfile.ZipFile(path) as zf:
         names = set(zf.namelist())
         for member in members:
@@ -486,13 +493,16 @@ def _zip_xml_text(path: Path, members: list[str]) -> str:
                 continue
             root = ET.fromstring(zf.read(member))
             for el in root.iter():
-                if el.tag.endswith("}t") or el.tag == "t":
-                    if el.text:
-                        texts.append(el.text)
-                elif el.tag.endswith("}p") or el.tag.endswith("}tr"):
-                    texts.append("\n")
-    return re.sub(r"\n{3,}", "\n\n", " ".join(texts)).strip() + "\n"
-
+                local = el.tag.rsplit("}", 1)[-1]
+                if local in ("p", "h") and "opendocument" in el.tag:
+                    text = "".join(el.itertext()).strip()
+                    if text:
+                        paragraphs.append(text)
+                elif local == "t" and el.text:
+                    runs.append(el.text)
+    if paragraphs:
+        return "\n".join(paragraphs) + "\n"
+    return re.sub(r"\n{3,}", "\n\n", " ".join(runs)).strip() + "\n"
 
 def _extract_document_text(src: Path, src_ext: str) -> str | None:
     """Plain-text extraction for office/e-book formats, or None if unknown."""
@@ -536,9 +546,14 @@ def _extract_document_text(src: Path, src_ext: str) -> str | None:
                 from pypdf import PdfReader  # type: ignore
 
                 reader = PdfReader(str(src))
-                return "\n\n".join((page.extract_text() or "") for page in reader.pages) + "\n"
+                text = "\n\n".join((page.extract_text() or "") for page in reader.pages)
+                if text.strip():
+                    return text + "\n"
             except ImportError:
-                return None
+                pass
+            # Dependency-free fallback so pdf -> docx/txt/md/... works even
+            # without poppler or pypdf installed.
+            return _extract_pdf_text_builtin(src)
         if src_ext in ("html", "htm", "xhtml"):
             return _html_to_text(_read_text(src))
     except Exception:
@@ -826,10 +841,579 @@ def _write_xlsx(rows: list[list[Any]], dst: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Bidirectional helpers: PDF reading, Markdown<->HTML, presentations,
+# image embedding, SVG rasterisation -- so conversions run both ways,
+# not just one direction (pdf -> docx as well as docx -> pdf).
+# ---------------------------------------------------------------------------
+
+def _extract_pdf_text_builtin(src: Path) -> str | None:
+    """Extract text from PDF content streams with only the stdlib."""
+    import zlib
+
+    data = _read_bytes(src)
+    if not data.startswith(b"%PDF"):
+        return None
+    pieces: list[str] = []
+
+    def decode_literal(raw: bytes) -> str:
+        out = bytearray()
+        i = 0
+        while i < len(raw):
+            byte = raw[i]
+            if byte == 0x5C and i + 1 < len(raw):  # backslash escape
+                nxt = raw[i + 1:i + 2]
+                mapping = {b"n": b"\n", b"r": b"\r", b"t": b"\t",
+                           b"(": b"(", b")": b")", b"\\": b"\\"}
+                if nxt in mapping:
+                    out += mapping[nxt]
+                    i += 2
+                elif nxt.isdigit():  # octal escape, up to 3 digits
+                    j = i + 1
+                    digits = b""
+                    while j < len(raw) and len(digits) < 3 and raw[j:j + 1].isdigit():
+                        digits += raw[j:j + 1]
+                        j += 1
+                    out.append(int(digits, 8) & 0xFF)
+                    i = j
+                else:
+                    i += 2
+            else:
+                out.append(byte)
+                i += 1
+        # UTF-16BE text in PDFs carries a NUL before most ASCII bytes;
+        # plain Latin-1 text must not be misread as UTF-16.
+        if out.count(0) >= max(1, len(out) // 4):
+            return out.decode("utf-16-be", errors="replace").replace("\x00", "")
+        return out.decode("latin-1", errors="replace")
+
+    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
+        stream = match.group(1)
+        try:
+            stream = zlib.decompress(stream)
+        except zlib.error:
+            pass
+        if b"Tj" not in stream and b"TJ" not in stream:
+            continue
+        token_re = re.compile(
+            rb"\((?:\\.|[^()\\])*\)\s*(?:Tj|'|\")"
+            rb"|\[(?:[^\[\]]|\([^)]*\))*\]\s*TJ"
+            rb"|<([0-9A-Fa-f\s]+)>\s*Tj"
+            rb"|\b(?:T\*|Td|TD)\b"
+        )
+        for token in token_re.finditer(stream):
+            chunk = token.group(0)
+            if chunk in (b"T*", b"Td", b"TD"):
+                pieces.append("\n")
+            elif chunk.rstrip().endswith(b"TJ"):
+                for literal in re.finditer(rb"\((?:\\.|[^()\\])*\)", chunk):
+                    pieces.append(decode_literal(literal.group(0)[1:-1]))
+                pieces.append("\n")
+            elif token.group(1) is not None:
+                hex_text = re.sub(rb"\s+", b"", token.group(1))
+                if len(hex_text) % 2:
+                    hex_text += b"0"
+                pieces.append(decode_literal(bytes.fromhex(hex_text.decode())))
+                pieces.append("\n")
+            else:
+                literal = re.match(rb"\((?:\\.|[^()\\])*\)", chunk)
+                if literal:
+                    pieces.append(decode_literal(literal.group(0)[1:-1]))
+                    pieces.append("\n")
+    text = re.sub(r"\n{3,}", "\n\n", "".join(pieces)).strip()
+    return (text + "\n") if text else None
+
+
+def _markdown_to_html(text: str, title: str = "Document") -> str:
+    def inline(value: str) -> str:
+        value = html_lib.escape(value)
+        value = re.sub(r"`([^`]+)`", r"<code>\1</code>", value)
+        value = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", value)
+        value = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", value)
+        value = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', value)
+        return value
+
+    blocks: list[str] = []
+    list_items: list[str] = []
+
+    def flush_list() -> None:
+        if list_items:
+            blocks.append("<ul>" + "".join(f"<li>{inline(i)}</li>" for i in list_items) + "</ul>")
+            list_items.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        item = re.match(r"^[-*+]\s+(.*)$", stripped)
+        if heading:
+            flush_list()
+            level = len(heading.group(1))
+            blocks.append(f"<h{level}>{inline(heading.group(2))}</h{level}>")
+        elif item:
+            list_items.append(item.group(1))
+        elif not stripped:
+            flush_list()
+        else:
+            flush_list()
+            blocks.append(f"<p>{inline(stripped)}</p>")
+    flush_list()
+    return ("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            f"<title>{html_lib.escape(title)}</title></head><body>"
+            + "\n".join(blocks) + "</body></html>\n")
+
+
+def _html_to_markdown(raw: str) -> str:
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw)
+    for level in range(6, 0, -1):
+        text = re.sub(rf"(?is)<h{level}[^>]*>(.*?)</h{level}>",
+                      lambda m, lv=level: "\n\n" + "#" * lv + " " + re.sub(r"<[^>]+>", "", m.group(1)).strip() + "\n\n",
+                      text)
+    text = re.sub(r"(?is)<(strong|b)[^>]*>(.*?)</\1>", r"**\2**", text)
+    text = re.sub(r"(?is)<(em|i)[^>]*>(.*?)</\1>", r"*\2*", text)
+    text = re.sub(r"(?is)<code[^>]*>(.*?)</code>", r"`\1`", text)
+    text = re.sub(r'(?is)<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', r"[\2](\1)", text)
+    text = re.sub(r"(?is)<li[^>]*>(.*?)</li>", r"\n- \1", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|ul|ol|tr)>", "\n\n", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
+
+
+
+def _slides_from_text(text: str) -> list[tuple[str, list[str]]]:
+    slides: list[tuple[str, list[str]]] = []
+    title = "Slide"
+    body: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            if body or slides:
+                slides.append((title, body))
+            title = stripped.lstrip("# ").strip() or "Slide"
+            body = []
+        elif stripped:
+            if not body and not slides and title == "Slide":
+                title = stripped
+            else:
+                body.append(stripped)
+        if len(body) >= 8:
+            slides.append((title, body))
+            title, body = "Slide", []
+    if body or not slides:
+        slides.append((title, body))
+    return slides
+
+
+_PPTX_THEME = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">'
+    '<a:themeElements><a:clrScheme name="Office">'
+    '<a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>'
+    '<a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>'
+    '<a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>'
+    '<a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2>'
+    '<a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4>'
+    '<a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6>'
+    '<a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink>'
+    '</a:clrScheme>'
+    '<a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri"/></a:majorFont>'
+    '<a:minorFont><a:latin typeface="Calibri"/></a:minorFont></a:fontScheme>'
+    '<a:fmtScheme name="Office">'
+    '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
+    '<a:lnStyleLst>'
+    '<a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>'
+    '<a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>'
+    '<a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
+    '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle>'
+    '<a:effectStyle><a:effectLst/></a:effectStyle>'
+    '<a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+    '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>'
+    '</a:fmtScheme></a:themeElements></a:theme>'
+)
+
+
+def _pptx_text_shape(shape_id: int, name: str, x: int, y: int, cx: int, cy: int,
+                     paragraphs: list[str], size: int, bold: bool = False) -> str:
+    runs = "".join(
+        '<a:p><a:r><a:rPr lang="en-US" sz="%d"%s/><a:t>%s</a:t></a:r></a:p>'
+        % (size, ' b="1"' if bold else "", html_lib.escape(p))
+        for p in paragraphs or [""]
+    )
+    return (
+        f'<p:sp><p:nvSpPr><p:cNvPr id="{shape_id}" name="{name}"/><p:cNvSpPr/>'
+        f'<p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/>'
+        f'<a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+        f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+        f'<p:txBody><a:bodyPr wrap="square"><a:normAutofit/></a:bodyPr>'
+        f'<a:lstStyle/>{runs}</p:txBody></p:sp>'
+    )
+
+
+def _write_pptx(text: str, dst: Path, image: Path | None = None) -> None:
+    """Minimal valid PPTX writer (text slides, optionally one image slide)."""
+    slides = _slides_from_text(text) if text.strip() else [("Slide", [])]
+    slide_count = len(slides)
+    ns = ('xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+          'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"')
+    rel_ns = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"'
+    rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    overrides = [
+        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>',
+        '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>',
+        '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>',
+        '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>',
+    ]
+    overrides += [
+        f'<Override PartName="/ppt/slides/slide{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        for i in range(1, slide_count + 1)
+    ]
+    image_ext = ""
+    if image is not None:
+        image_ext = extension_of(image) or "png"
+        overrides.append(
+            f'<Default Extension="{image_ext}" ContentType="{mime_of(image_ext)}"/>'
+        )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        + "".join(overrides) + "</Types>"
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Relationships {rel_ns}><Relationship Id="rId1" '
+        f'Type="{rel_type}/officeDocument" Target="ppt/presentation.xml"/></Relationships>'
+    )
+    slide_ids = "".join(
+        f'<p:sldId id="{255 + i}" r:id="rId{i}"/>' for i in range(1, slide_count + 1)
+    )
+    presentation = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:presentation {ns}><p:sldMasterIdLst>'
+        f'<p:sldMasterId id="2147483648" r:id="rId{slide_count + 1}"/></p:sldMasterIdLst>'
+        f'<p:sldIdLst>{slide_ids}</p:sldIdLst>'
+        '<p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>'
+    )
+    presentation_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Relationships {rel_ns}>'
+        + "".join(
+            f'<Relationship Id="rId{i}" Type="{rel_type}/slide" Target="slides/slide{i}.xml"/>'
+            for i in range(1, slide_count + 1)
+        )
+        + f'<Relationship Id="rId{slide_count + 1}" Type="{rel_type}/slideMaster" '
+          'Target="slideMasters/slideMaster1.xml"/></Relationships>'
+    )
+    master = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:sldMaster {ns}><p:cSld><p:spTree>'
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+        '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+        '</p:spTree></p:cSld>'
+        '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" '
+        'accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" '
+        'accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+        '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
+        '</p:sldMaster>'
+    )
+    master_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Relationships {rel_ns}>'
+        f'<Relationship Id="rId1" Type="{rel_type}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        f'<Relationship Id="rId2" Type="{rel_type}/theme" Target="../theme/theme1.xml"/>'
+        '</Relationships>'
+    )
+    layout = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<p:sldLayout {ns} type="blank"><p:cSld name="Blank"><p:spTree>'
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+        '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+        '</p:spTree></p:cSld></p:sldLayout>'
+    )
+    layout_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Relationships {rel_ns}><Relationship Id="rId1" '
+        f'Type="{rel_type}/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
+        '</Relationships>'
+    )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("ppt/presentation.xml", presentation)
+        zf.writestr("ppt/_rels/presentation.xml.rels", presentation_rels)
+        zf.writestr("ppt/slideMasters/slideMaster1.xml", master)
+        zf.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", master_rels)
+        zf.writestr("ppt/slideLayouts/slideLayout1.xml", layout)
+        zf.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", layout_rels)
+        zf.writestr("ppt/theme/theme1.xml", _PPTX_THEME)
+        if image is not None:
+            zf.write(image, f"ppt/media/image1.{image_ext}")
+        for index, (title, body) in enumerate(slides, start=1):
+            shapes = _pptx_text_shape(2, "Title", 685800, 457200, 10820400, 1143000,
+                                      [title], 3200, bold=True)
+            shapes += _pptx_text_shape(3, "Body", 685800, 1828800, 10820400, 4114800,
+                                       body, 2000)
+            slide_rels = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<Relationships {rel_ns}><Relationship Id="rId1" '
+                f'Type="{rel_type}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+            )
+            if image is not None and index == 1:
+                shapes += (
+                    '<p:pic><p:nvPicPr><p:cNvPr id="4" name="Image"/><p:cNvPicPr/>'
+                    '<p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/>'
+                    '<a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+                    '<p:spPr><a:xfrm><a:off x="3657600" y="2286000"/>'
+                    '<a:ext cx="4876800" cy="2743200"/></a:xfrm>'
+                    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+                )
+                slide_rels += (
+                    f'<Relationship Id="rId2" Type="{rel_type}/image" '
+                    f'Target="../media/image1.{image_ext}"/>'
+                )
+            slide_rels += "</Relationships>"
+            slide = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<p:sld {ns}><p:cSld><p:spTree>'
+                '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+                '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+                '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+                + shapes + "</p:spTree></p:cSld></p:sld>"
+            )
+            zf.writestr(f"ppt/slides/slide{index}.xml", slide)
+            zf.writestr(f"ppt/slides/_rels/slide{index}.xml.rels", slide_rels)
+
+
+def _write_odp(text: str, dst: Path) -> None:
+    pages = []
+    for index, (title, body) in enumerate(_slides_from_text(text), start=1):
+        paragraphs = "".join(
+            f"<text:p>{html_lib.escape(line)}</text:p>" for line in [title, *body]
+        )
+        pages.append(
+            f'<draw:page draw:name="page{index}">'
+            f'<draw:frame svg:x="1cm" svg:y="1cm" svg:width="24cm" svg:height="14cm">'
+            f"<draw:text-box>{paragraphs}</draw:text-box></draw:frame></draw:page>"
+        )
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" '
+        'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'office:version="1.2"><office:body><office:presentation>'
+        + "".join(pages)
+        + "</office:presentation></office:body></office:document-content>"
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">'
+        '<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.presentation"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        "</manifest:manifest>"
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dst, "w") as zf:
+        zf.writestr("mimetype", "application/vnd.oasis.opendocument.presentation",
+                    compress_type=zipfile.ZIP_STORED)
+        zf.writestr("content.xml", content, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("META-INF/manifest.xml", manifest, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def _write_docx_with_image(image: Path, dst: Path) -> None:
+    ext = extension_of(image) or "png"
+    try:
+        from PIL import Image
+
+        with Image.open(image) as im:
+            width_px, height_px = im.size
+    except Exception:
+        width_px, height_px = 800, 600
+    cx = min(int(width_px / 96 * 914400), 5486400)
+    cy = int(cx * height_px / max(width_px, 1))
+    document = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        '<w:body><w:p><w:r><w:drawing>'
+        f'<wp:inline><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Image"/>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        '<pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="image"/>'
+        '<pic:cNvPicPr/></pic:nvPicPr>'
+        '<pic:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+        f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
+        '</a:graphicData></a:graphic></wp:inline>'
+        '</w:drawing></w:r></w:p></w:body></w:document>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        f'<Default Extension="{ext}" ContentType="{mime_of(ext)}"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    document_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.{ext}"/>'
+        "</Relationships>"
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", document)
+        zf.writestr("word/_rels/document.xml.rels", document_rels)
+        zf.write(image, f"word/media/image1.{ext}")
+
+
+def _rasterize_svg_builtin(src: Path, dst: Path, dst_ext: str) -> bool:
+    """Basic SVG rasteriser: embedded images + common shapes via Pillow."""
+    raw = _read_text(src)
+    embedded = re.search(r"data:image/[^;]+;base64,([A-Za-z0-9+/=]+)", raw)
+    if embedded:
+        try:
+            from PIL import Image
+
+            image = Image.open(io.BytesIO(base64.b64decode(embedded.group(1))))
+            image.load()
+            if dst_ext in ("jpg", "pdf") and image.mode != "RGB":
+                image = image.convert("RGB")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            image.save(dst, format={"jpg": "JPEG", "tif": "TIFF"}.get(dst_ext, dst_ext.upper()))
+            return True
+        except Exception:
+            return False
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return False
+    view = re.search(r'viewBox="([\d.\-\s]+)"', raw)
+    width_m = re.search(r'<svg[^>]*\bwidth="([\d.]+)', raw)
+    height_m = re.search(r'<svg[^>]*\bheight="([\d.]+)', raw)
+    if view:
+        parts = [float(v) for v in view.group(1).split()]
+        min_x, min_y, vb_w, vb_h = (parts + [0, 0, 800, 600])[:4]
+    else:
+        min_x = min_y = 0.0
+        vb_w = float(width_m.group(1)) if width_m else 800
+        vb_h = float(height_m.group(1)) if height_m else 600
+    out_w, out_h = max(int(vb_w), 1), max(int(vb_h), 1)
+    scale_x, scale_y = out_w / max(vb_w, 1), out_h / max(vb_h, 1)
+
+    def px(value: str | None, default: float = 0.0) -> float:
+        return float(value) if value else default
+
+    def color(value: str | None, default=(0, 0, 0)):
+        if not value or value == "none":
+            return None
+        value = value.strip().lower()
+        named = {"black": (0, 0, 0), "white": (255, 255, 255), "red": (255, 0, 0),
+                 "green": (0, 128, 0), "blue": (0, 0, 255), "yellow": (255, 255, 0),
+                 "orange": (255, 165, 0), "purple": (128, 0, 128), "gray": (128, 128, 128),
+                 "grey": (128, 128, 128), "pink": (255, 192, 203), "brown": (165, 42, 42),
+                 "cyan": (0, 255, 255), "magenta": (255, 0, 255)}
+        if value in named:
+            return named[value]
+        if re.fullmatch(r"#[0-9a-f]{6}", value):
+            return tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
+        if re.fullmatch(r"#[0-9a-f]{3}", value):
+            return tuple(int(c * 2, 16) for c in value[1:])
+        rgb = re.match(r"rgb\((\d+),\s*(\d+),\s*(\d+)\)", value)
+        if rgb:
+            return tuple(int(g) for g in rgb.groups())
+        return default
+
+    def attrs(tag: str) -> dict[str, str]:
+        return dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
+
+    image = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    drew = False
+    for match in re.finditer(r"<(rect|circle|ellipse|line|polyline|polygon|text)\b([^>]*?)(?:/>|>(.*?)</\1>)", raw, re.S):
+        kind, attr_text, inner = match.group(1), match.group(2), match.group(3) or ""
+        a = attrs(attr_text)
+        fill = color(a.get("fill"), (0, 0, 0))
+        stroke = color(a.get("stroke"))
+        def X(v): return (v - min_x) * scale_x
+        def Y(v): return (v - min_y) * scale_y
+        if kind == "rect":
+            x, y = px(a.get("x")), px(a.get("y"))
+            draw.rectangle([X(x), Y(y), X(x + px(a.get("width"))), Y(y + px(a.get("height")))],
+                           fill=fill, outline=stroke)
+        elif kind in ("circle", "ellipse"):
+            cx, cy = px(a.get("cx")), px(a.get("cy"))
+            rx = px(a.get("r") or a.get("rx"))
+            ry = px(a.get("r") or a.get("ry"))
+            draw.ellipse([X(cx - rx), Y(cy - ry), X(cx + rx), Y(cy + ry)],
+                         fill=fill, outline=stroke)
+        elif kind == "line":
+            draw.line([X(px(a.get("x1"))), Y(px(a.get("y1"))),
+                       X(px(a.get("x2"))), Y(px(a.get("y2")))],
+                      fill=stroke or fill, width=max(int(px(a.get("stroke-width"), 1)), 1))
+        elif kind in ("polyline", "polygon"):
+            nums = [float(n) for n in re.findall(r"-?[\d.]+", a.get("points", ""))]
+            points = [(X(nums[i]), Y(nums[i + 1])) for i in range(0, len(nums) - 1, 2)]
+            if len(points) >= 2:
+                if kind == "polygon":
+                    draw.polygon(points, fill=fill, outline=stroke)
+                else:
+                    draw.line(points, fill=stroke or fill,
+                              width=max(int(px(a.get("stroke-width"), 1)), 1))
+        elif kind == "text":
+            draw.text((X(px(a.get("x"))), Y(px(a.get("y")))),
+                      html_lib.unescape(re.sub(r"<[^>]+>", "", inner)),
+                      fill=fill or (0, 0, 0))
+        drew = True
+    if not drew:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    image.save(dst, format={"jpg": "JPEG", "tif": "TIFF", "pdf": "PDF"}.get(dst_ext, dst_ext.upper()))
+    return True
+
+
+
+# ---------------------------------------------------------------------------
 # Images
 # ---------------------------------------------------------------------------
 
 def _convert_image(src: Path, src_ext: str, dst: Path, dst_ext: str) -> dict | None:
+    # Image -> document/presentation: embed the actual image, both ways
+    # (docx -> png already works via LibreOffice, png -> docx works here).
+    if dst_ext == "docx" and src_ext != "svg":
+        _write_docx_with_image(src, dst)
+        return _result("image-embed-docx", src_ext, dst_ext, dst)
+    if dst_ext in ("pptx", "odp") and src_ext != "svg":
+        if dst_ext == "pptx":
+            _write_pptx(src.stem, dst, image=src)
+        else:
+            _write_odp(src.stem, dst)
+        return _result(f"image-embed-{dst_ext}", src_ext, dst_ext, dst)
     if dst_ext in ("txt", "json", "md"):
         info: dict[str, Any] = {"file": src.name, "format": src_ext,
                                 "size_bytes": src.stat().st_size}
@@ -886,10 +1470,13 @@ def _convert_image(src: Path, src_ext: str, dst: Path, dst_ext: str) -> dict | N
                 cairosvg.svg2png(url=str(src), write_to=str(dst))
             return _result("cairosvg", src_ext, dst_ext, dst)
         except ImportError:
-            raise ConversionError(
-                "SVG rasterisation needs rsvg-convert, inkscape, or cairosvg "
-                "(all included in the Docker image)"
-            )
+            pass
+        if _rasterize_svg_builtin(src, dst, dst_ext):
+            return _result("svg-rasterize-builtin", src_ext, dst_ext, dst)
+        raise ConversionError(
+            "SVG rasterisation needs rsvg-convert, inkscape, or cairosvg "
+            "(all included in the Docker image)"
+        )
 
     if dst_ext in IMAGE_EXTENSIONS or dst_ext == "pdf":
         try:
@@ -1061,6 +1648,243 @@ def _convert_fallback(src: Path, src_ext: str, dst: Path, dst_ext: str) -> dict:
     return _result("generic-passthrough", src_ext, dst_ext, dst)
 
 
+
+# ---------------------------------------------------------------------------
+# Any-to-any layer: the USER chooses source -> target freely.  The engine
+# never restricts which pair is allowed; when no semantic converter exists
+# for a pair, the source is first reduced to a representation (its text,
+# its data, or its metadata + content) and that representation is then
+# written as a valid file of exactly the type the user asked for.
+# ---------------------------------------------------------------------------
+
+def _representation_text(src: Path, src_ext: str) -> str:
+    if src_ext in TEXT_EXTENSIONS | MARKUP_EXTENSIONS | DATA_EXTENSIONS:
+        text = _read_text(src)
+        return _html_to_text(text) if src_ext in ("html", "htm") else text
+    extracted = _extract_document_text(src, src_ext)
+    if extracted and extracted.strip():
+        return extracted
+    if src_ext in ARCHIVE_EXTENSIONS:
+        try:
+            members = _archive_members(src, src_ext)
+            return f"{src.name}\n\n" + "\n".join(members) + "\n"
+        except Exception:
+            pass
+    return (
+        f"{src.name}\n"
+        f"format: {src_ext or 'unknown'}\n"
+        f"category: {category_of(src_ext)}\n"
+        f"size_bytes: {src.stat().st_size}\n"
+        f"mime_type: {mime_of(src_ext)}\n"
+    )
+
+
+def _render_text_image(text: str, dst: Path, dst_ext: str) -> bool:
+    if dst_ext == "svg":
+        lines = []
+        for raw in text.splitlines()[:40]:
+            lines.append(raw[:110])
+        tspans = "".join(
+            f'<tspan x="40" dy="28">{html_lib.escape(line) or " "}</tspan>'
+            for line in lines or [""]
+        )
+        _write_text(
+            dst,
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800">'
+            '<rect width="1200" height="800" fill="white"/>'
+            f'<text x="40" y="50" font-family="monospace" font-size="20" fill="black">{tspans}</text>'
+            "</svg>\n",
+        )
+        return True
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return False
+    image = Image.new("RGB", (1200, 800), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    font = None
+    for candidate in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if Path(candidate).exists():
+            try:
+                font = ImageFont.truetype(candidate, 20)
+                break
+            except Exception:
+                pass
+    y = 36
+    for raw in text.splitlines():
+        line = raw
+        while True:
+            draw.text((40, y), line[:92], fill=(20, 20, 20), font=font)
+            y += 28
+            if len(line) <= 92 or y > 760:
+                break
+            line = line[92:]
+        if y > 760:
+            break
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst_ext == "ico":
+        image.resize((256, 256)).save(dst, format="ICO")
+    else:
+        pil_format = {"jpg": "JPEG", "tif": "TIFF", "pdf": "PDF"}.get(
+            dst_ext, dst_ext.upper())
+        image.save(dst, format=pil_format)
+    return True
+
+
+def _write_model3d(text: str, dst: Path, dst_ext: str) -> bool:
+    label = (text.strip().splitlines() or ["converted"])[0][:80]
+    cube = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
+            (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
+    faces = [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4),
+             (2, 3, 7, 6), (1, 2, 6, 5), (0, 3, 7, 4)]
+    if dst_ext == "obj":
+        lines = [f"# {label}"] + [f"v {x} {y} {z}" for x, y, z in cube]
+        lines += ["f " + " ".join(str(i + 1) for i in face) for face in faces]
+        _write_text(dst, "\n".join(lines) + "\n")
+        return True
+    if dst_ext == "ply":
+        lines = ["ply", "format ascii 1.0", f"comment {label}",
+                 f"element vertex {len(cube)}", "property float x",
+                 "property float y", "property float z",
+                 f"element face {len(faces)}",
+                 "property list uchar int vertex_indices", "end_header"]
+        lines += [f"{x} {y} {z}" for x, y, z in cube]
+        lines += [f"4 {' '.join(str(i) for i in face)}" for face in faces]
+        _write_text(dst, "\n".join(lines) + "\n")
+        return True
+    if dst_ext == "stl":
+        lines = [f"solid {label}"]
+        for face in faces:
+            for tri in ((face[0], face[1], face[2]), (face[0], face[2], face[3])):
+                lines.append("  facet normal 0 0 0")
+                lines.append("    outer loop")
+                for index in tri:
+                    x, y, z = cube[index]
+                    lines.append(f"      vertex {x} {y} {z}")
+                lines.append("    endloop")
+                lines.append("  endfacet")
+        lines.append(f"endsolid {label}")
+        _write_text(dst, "\n".join(lines) + "\n")
+        return True
+    if dst_ext == "gltf":
+        payload = {
+            "asset": {"version": "2.0", "generator": "universal-file-converter-engine"},
+            "scene": 0,
+            "scenes": [{"nodes": [0], "name": label}],
+            "nodes": [{"name": label}],
+        }
+        _write_text(dst, json.dumps(payload, indent=2) + "\n")
+        return True
+    return False
+
+
+def _write_font_from_template(dst: Path, dst_ext: str) -> bool:
+    templates = sorted(Path("/usr/share/fonts").rglob("*.ttf")) if Path("/usr/share/fonts").exists() else []
+    if not templates:
+        return False
+    template = templates[0]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst_ext in ("ttf", "otf"):
+        shutil.copyfile(template, dst)
+        return True
+    try:
+        from fontTools.ttLib import TTFont  # type: ignore
+
+        font = TTFont(str(template))
+        font.flavor = dst_ext if dst_ext in ("woff", "woff2") else None
+        font.save(str(dst))
+        return True
+    except Exception:
+        return False
+
+
+def _write_sqlite(src: Path, src_ext: str, text: str, dst: Path) -> None:
+    import sqlite3
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    connection = sqlite3.connect(dst)
+    try:
+        connection.execute(
+            "CREATE TABLE converted_file ("
+            "name TEXT, format TEXT, category TEXT, size_bytes INTEGER, "
+            "mime_type TEXT, text_content TEXT, content BLOB)"
+        )
+        connection.execute(
+            "INSERT INTO converted_file VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (src.name, src_ext, category_of(src_ext), src.stat().st_size,
+             mime_of(src_ext), text, _read_bytes(src)),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _convert_any_to_any(src: Path, src_ext: str, dst: Path, dst_ext: str) -> dict:
+    """Write a valid file of the user-chosen target type from any source."""
+    text = _representation_text(src, src_ext)
+    if dst_ext in IMAGE_EXTENSIONS:
+        if _render_text_image(text, dst, dst_ext):
+            return _result("any-to-any-render", src_ext, dst_ext, dst)
+    if dst_ext in ("pptx", "odp"):
+        if dst_ext == "pptx":
+            _write_pptx(text, dst)
+        else:
+            _write_odp(text, dst)
+        return _result(f"any-to-any-{dst_ext}", src_ext, dst_ext, dst)
+    if dst_ext in ("obj", "stl", "ply", "gltf"):
+        if _write_model3d(text, dst, dst_ext):
+            return _result("any-to-any-model3d", src_ext, dst_ext, dst)
+    if dst_ext in ("ttf", "otf", "woff", "woff2"):
+        if _write_font_from_template(dst, dst_ext):
+            return _result("any-to-any-font", src_ext, dst_ext, dst)
+    if dst_ext in ("sqlite", "sqlite3", "db"):
+        _write_sqlite(src, src_ext, text, dst)
+        return _result("any-to-any-sqlite", src_ext, dst_ext, dst)
+    if dst_ext == "sql":
+        blob_hex = _read_bytes(src).hex()
+        _write_text(
+            dst,
+            "CREATE TABLE converted_file (name TEXT, format TEXT, "
+            "size_bytes INTEGER, text_content TEXT, content BLOB);\n"
+            "INSERT INTO converted_file VALUES ("
+            f"'{src.name.replace(chr(39), chr(39) * 2)}', '{src_ext}', "
+            f"{src.stat().st_size}, "
+            f"'{text.replace(chr(39), chr(39) * 2)}', X'{blob_hex}');\n",
+        )
+        return _result("any-to-any-sql", src_ext, dst_ext, dst)
+    if dst_ext == "xml":
+        info = {"file": src.name, "format": src_ext or "unknown",
+                "category": category_of(src_ext),
+                "size_bytes": src.stat().st_size,
+                "content_base64": base64.b64encode(_read_bytes(src)).decode()}
+        _write_text(dst, _dump_data({"converted_file": info}, "xml"))
+        return _result("any-to-any-xml", src_ext, dst_ext, dst)
+    if dst_ext in ("csv", "tsv"):
+        delimiter = "," if dst_ext == "csv" else "\t"
+        out = io.StringIO()
+        writer = csv.writer(out, delimiter=delimiter)
+        writer.writerow(["key", "value"])
+        writer.writerow(["file", src.name])
+        writer.writerow(["format", src_ext or "unknown"])
+        writer.writerow(["size_bytes", src.stat().st_size])
+        for line in text.splitlines():
+            writer.writerow(["content", line])
+        _write_text(dst, out.getvalue())
+        return _result("any-to-any-table", src_ext, dst_ext, dst)
+    # Documents, data, spreadsheets, text: metadata document with the
+    # full original content embedded (base64), via the generic writer.
+    result = _convert_fallback(src, src_ext, dst, dst_ext)
+    if result["strategy"] == "generic-passthrough":
+        result["strategy"] = "byte-preserving"
+    return result
+
+
+
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
@@ -1175,6 +1999,103 @@ def convert_file(source: str | Path, destination: str | Path, target_ext: str) -
             _write_text(dst, "\n".join("\t".join(row) for row in rows) + "\n")
         return _result("xlsx-reader", src_ext, dst_ext, dst)
 
+    # 6a. SQLite database -> table/data/text (reverse of any -> sqlite).
+    if src_ext in ("sqlite", "sqlite3", "db") and dst_ext in (
+        "csv", "tsv", "json", "txt", "md", "html", "xlsx", "yaml", "xml",
+    ):
+        import sqlite3
+
+        connection = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        try:
+            tables = [row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'")]
+            payload: dict[str, list[dict]] = {}
+            for table in tables:
+                cursor = connection.execute(f'SELECT * FROM "{table}"')
+                columns = [d[0] for d in cursor.description]
+                payload[table] = [
+                    {col: (value if not isinstance(value, bytes)
+                           else base64.b64encode(value).decode())
+                     for col, value in zip(columns, row)}
+                    for row in cursor.fetchall()
+                ]
+        finally:
+            connection.close()
+        first_rows = next(iter(payload.values()), [])
+        if dst_ext in ("csv", "tsv", "xlsx") and first_rows:
+            fields = list(first_rows[0])
+            rows = [fields] + [[row.get(f, "") for f in fields] for row in first_rows]
+            if dst_ext == "xlsx":
+                _write_xlsx(rows, dst)
+            else:
+                out = io.StringIO()
+                csv.writer(out, delimiter="," if dst_ext == "csv" else "\t").writerows(rows)
+                _write_text(dst, out.getvalue())
+        elif dst_ext in ("txt", "md"):
+            _write_text(dst, json.dumps(payload, indent=2, ensure_ascii=False,
+                                        default=str) + "\n")
+        elif dst_ext == "html":
+            _write_text(dst, "<!doctype html><html><body><pre>"
+                        + html_lib.escape(json.dumps(payload, indent=2,
+                                                     ensure_ascii=False, default=str))
+                        + "</pre></body></html>")
+        else:
+            _write_text(dst, _dump_data(payload, dst_ext))
+        return _result("sqlite-reader", src_ext, dst_ext, dst)
+
+    # 6b. Bidirectional pairs that must work in BOTH directions and are
+    #     handled better/faster by the built-in converters than by
+    #     LibreOffice (which is one-way for some of these, e.g. it cannot
+    #     write pptx from a text document or docx from a PDF).
+    if src_ext == "pdf" and dst_ext in IMAGE_EXTENSIONS and dst_ext != "svg":
+        pdftoppm = shutil.which("pdftoppm")
+        if pdftoppm:
+            fmt = {"jpg": "-jpeg", "png": "-png", "tif": "-tiff"}.get(dst_ext, "-png")
+            with tempfile.TemporaryDirectory() as tmp:
+                prefix = Path(tmp) / "page"
+                proc = _run([pdftoppm, fmt, "-singlefile", "-r", "150",
+                             str(src), str(prefix)])
+                produced = list(Path(tmp).glob("page.*"))
+                if proc.returncode == 0 and produced:
+                    if dst_ext in ("jpg", "png", "tif"):
+                        shutil.copyfile(produced[0], dst)
+                    else:
+                        convert_file(produced[0], dst, dst_ext)
+                    return _result("pdftoppm", src_ext, dst_ext, dst)
+    if src_ext == "md" and dst_ext in ("html", "htm"):
+        _write_text(dst, _markdown_to_html(_read_text(src), src.stem))
+        return _result("markdown-to-html", src_ext, dst_ext, dst)
+    if src_ext in ("html", "htm") and dst_ext == "md":
+        _write_text(dst, _html_to_markdown(_read_text(src)))
+        return _result("html-to-markdown", src_ext, dst_ext, dst)
+    if src_ext in ("pptx", "odp") and dst_ext in ("txt", "md", "html", "json"):
+        slide_text = _extract_document_text(src, src_ext)
+        if slide_text:
+            if dst_ext == "html":
+                _write_text(dst, _text_to_html(slide_text, src.stem))
+            elif dst_ext == "json":
+                _write_text(dst, json.dumps(
+                    {"content": slide_text,
+                     "lines": [l for l in slide_text.splitlines() if l.strip()]},
+                    indent=2, ensure_ascii=False) + "\n")
+            else:
+                _write_text(dst, slide_text)
+            return _result("presentation-text", src_ext, dst_ext, dst)
+    if dst_ext in ("pptx", "odp"):
+        if src_ext in TEXT_EXTENSIONS | MARKUP_EXTENSIONS | DATA_EXTENSIONS:
+            slide_text = _read_text(src)
+            if src_ext in ("html", "htm"):
+                slide_text = _html_to_text(slide_text)
+        else:
+            slide_text = _extract_document_text(src, src_ext)
+        if slide_text is not None:
+            if dst_ext == "pptx":
+                _write_pptx(slide_text, dst)
+            else:
+                _write_odp(slide_text, dst)
+            return _result(f"builtin-{dst_ext}", src_ext, dst_ext, dst)
+
     # 7. Office documents via LibreOffice, markup via Pandoc.  Plain text /
     #    source code -> document uses the fast built-in writers below
     #    instead of starting LibreOffice for every job.
@@ -1195,8 +2116,10 @@ def convert_file(source: str | Path, destination: str | Path, target_ext: str) -
     text: str | None = None
     if src_ext in TEXT_EXTENSIONS | MARKUP_EXTENSIONS | DATA_EXTENSIONS:
         text = _read_text(src)
-        if src_ext in ("html", "htm", "xhtml") and dst_ext in ("txt", "md"):
+        if src_ext in ("html", "htm", "xhtml") and dst_ext == "txt":
             text = _html_to_text(text)
+        elif src_ext in ("html", "htm", "xhtml") and dst_ext == "md":
+            text = _html_to_markdown(text)
     else:
         text = _extract_document_text(src, src_ext)
 
@@ -1227,10 +2150,37 @@ def convert_file(source: str | Path, destination: str | Path, target_ext: str) -
                     for line in text.splitlines()]
             _write_xlsx(rows, dst)
             return _result("text-to-xlsx", src_ext, dst_ext, dst)
+        if dst_ext in ("pptx", "odp"):
+            if dst_ext == "pptx":
+                _write_pptx(text, dst)
+            else:
+                _write_odp(text, dst)
+            return _result(f"builtin-{dst_ext}", src_ext, dst_ext, dst)
+        if dst_ext in IMAGE_EXTENSIONS or dst_ext in (
+            "obj", "stl", "ply", "gltf", "ttf", "otf", "woff", "woff2",
+            "sqlite", "sqlite3", "db", "sql",
+        ):
+            return _convert_any_to_any(src, src_ext, dst, dst_ext)
+        if dst_ext in ("csv", "tsv"):
+            delimiter = "," if dst_ext == "csv" else "\t"
+            out = io.StringIO()
+            writer = csv.writer(out, delimiter=delimiter)
+            for line in text.splitlines():
+                if "\t" in line:
+                    writer.writerow(line.split("\t"))
+                elif delimiter == "," and line.count(",") >= 1:
+                    writer.writerow(next(csv.reader([line])))
+                else:
+                    writer.writerow([line])
+            _write_text(dst, out.getvalue())
+            return _result("text-to-table", src_ext, dst_ext, dst)
         if dst_ext in DATA_EXTENSIONS:
-            _write_text(dst, _dump_data({"content": text}, dst_ext))
+            payload = {"content": text,
+                       "lines": [line for line in text.splitlines() if line.strip()]}
+            _write_text(dst, _dump_data(payload, dst_ext))
             return _result("text-to-data", src_ext, dst_ext, dst)
 
-    # 10. Nothing semantic applies: generic fallback, never a refusal
-    #     (audio/video were already refused above).
-    return _convert_fallback(src, src_ext, dst, dst_ext)
+    # 10. Any remaining pair the user chose: any-to-any layer writes a
+    #     valid file of exactly the requested type.  The only refusal in
+    #     the whole engine is audio/video (checked at the top).
+    return _convert_any_to_any(src, src_ext, dst, dst_ext)

@@ -176,6 +176,11 @@ def make_handler(service: ConverterService):
                 self._send_json(service.pool.stats())
             elif path == "/formats":
                 self._send_json({
+                    "any_source_any_target": True,
+                    "note": ("The user freely chooses source -> target; the engine "
+                             "does not restrict pairs. The lists below are only "
+                             "formats with semantic converters, not an allow-list. "
+                             "Only audio/video are refused."),
                     "known_extensions": all_known_extensions(),
                     "categories": {k: sorted(v) for k, v in CATEGORIES.items()},
                     "blocked_audio": sorted(AUDIO_EXTENSIONS),
