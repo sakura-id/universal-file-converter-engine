@@ -1,0 +1,20 @@
+services:
+  converter:
+    build: .
+    container_name: universal-file-converter-engine
+    ports:
+      - "8080:8080"
+    environment:
+      # Required topology: 6 engines, 5 workers each, 30 jobs per engine
+      # (180 concurrent jobs; anything beyond that queues FIFO).
+      ENGINE_COUNT: "6"
+      WORKERS_PER_ENGINE: "5"
+      JOBS_PER_ENGINE: "30"
+      MAX_UPLOAD_MB: "100"
+      # API_KEY: "change-me"   # uncomment to require X-API-Key header
+    volumes:
+      - converter-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  converter-data:

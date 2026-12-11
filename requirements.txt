@@ -1,0 +1,8 @@
+# The engine core runs on the Python standard library alone.
+# These packages unlock more semantic converters when present
+# (the Docker image installs all of them plus LibreOffice/Pandoc).
+Pillow>=10.0
+PyYAML>=6.0
+fonttools[woff]>=4.0
+py7zr>=0.20
+pypdf>=4.0
