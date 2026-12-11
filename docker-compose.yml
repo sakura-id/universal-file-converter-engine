@@ -5,11 +5,14 @@ services:
     ports:
       - "8080:8080"
     environment:
-      # Required topology: 6 engines, 5 workers each, 30 jobs per engine
-      # (180 concurrent jobs; anything beyond that queues FIFO).
+      # Required topology: 6 engines, 5 workers each, 20 jobs per worker
+      # (100 jobs per engine, 600 concurrent; overflow queues FIFO).
       ENGINE_COUNT: "6"
       WORKERS_PER_ENGINE: "5"
-      JOBS_PER_ENGINE: "30"
+      JOBS_PER_WORKER: "20"
+      JOBS_PER_ENGINE: "100"
+      LIBREOFFICE_CONCURRENCY: "8"
+      CORS_ALLOW_ORIGIN: "*"
       MAX_UPLOAD_MB: "100"
       # API_KEY: "change-me"   # uncomment to require X-API-Key header
     volumes:

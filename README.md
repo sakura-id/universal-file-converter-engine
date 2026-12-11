@@ -8,21 +8,22 @@ sampai format asing sekalipun: semua pasangan diterima dan diproses
 bolak-balik. Satu-satunya pengecualian adalah audio dan video, baik
 sebagai sumber maupun target.
 
-## Arsitektur: 6 engine × 5 worker × 30 pekerjaan
+## Arsitektur: 6 engine × 5 worker × 20 pekerjaan per worker
 
 ```
                  ┌─ engine-1 ─ worker-1..5 ─┐
                  ├─ engine-2 ─ worker-1..5 ─┤
-  request ──► FIFO queue ─ engine-3 ─ worker-1..5 ─┤  30 job/engine
-                 ├─ engine-4 ─ worker-1..5 ─┤  = 180 job bersamaan
+  request ──► FIFO queue ─ engine-3 ─ worker-1..5 ─┤  100 job/engine
+                 ├─ engine-4 ─ worker-1..5 ─┤  = 600 job bersamaan
                  ├─ engine-5 ─ worker-1..5 ─┤
                  └─ engine-6 ─ worker-1..5 ─┘
 ```
 
 - **6 engine** berjalan sekaligus.
 - Setiap engine punya **5 worker**.
-- Setiap engine menerima **30 pekerjaan sekaligus** (6 job per worker),
-  total **180 pekerjaan bersamaan**.
+- Setiap worker mengerjakan **20 pekerjaan sekaligus**, jadi setiap
+  engine menerima **100 pekerjaan bersamaan** (5 worker × 20), total
+  **600 pekerjaan bersamaan**.
 - Pekerjaan berikutnya **mengantri FIFO** dan otomatis diambil worker yang
   bebas — client tidak perlu retry.
 - Setiap job mencatat engine + worker yang menanganinya; `GET /stats`
@@ -85,7 +86,7 @@ LibreOffice/Pandoc dipakai otomatis bila terpasang di sistem.
 ## API
 
 ```bash
-# Sinkron: upload → tunggu (mengantri bila 180 slot penuh) → unduh hasil
+# Sinkron: upload → tunggu (mengantri bila 600 slot penuh) → unduh hasil
 curl -F file=@laporan.docx -F to=pdf http://localhost:8080/convert -o laporan.pdf
 
 # Raw body juga bisa
@@ -116,7 +117,8 @@ python -m converter_engine formats
 |---|---|---|
 | `ENGINE_COUNT` | `6` | jumlah engine |
 | `WORKERS_PER_ENGINE` | `5` | worker per engine |
-| `JOBS_PER_ENGINE` | `30` | job bersamaan per engine |
+| `JOBS_PER_WORKER` | `20` | job bersamaan per worker |
+| `JOBS_PER_ENGINE` | `100` | job bersamaan per engine |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | alamat API |
 | `MAX_UPLOAD_MB` | `100` | batas ukuran upload |
 | `API_KEY` | _(kosong)_ | bila diisi, wajib header `X-API-Key` |
@@ -128,7 +130,7 @@ python -m converter_engine formats
 converter_engine/
 ├── formats.py     # registry format + blokir audio/video
 ├── converters.py  # strategi konversi: semantik dulu, fallback generik terakhir
-├── engine.py      # pool 6 engine × 5 worker × 30 job + antrian FIFO
+├── engine.py      # pool 6 engine × 5 worker × 20 job/worker + antrian FIFO
 ├── server.py      # HTTP API (standard library saja)
 └── cli.py         # CLI convert/serve/formats
 tests/             # unit test converter + topologi/antrian engine
@@ -143,5 +145,14 @@ python -m unittest discover -s tests -v
 ```
 
 Test mencakup: penolakan audio/video dua arah, dokumen/data/arsip/gambar,
-format tak dikenal, topologi persis 6×5×30=180, dan perilaku antrian saat
+format tak dikenal, topologi persis 6×5×20=600, dan perilaku antrian saat
 job melebihi kapasitas (termasuk 200 job ke pool ukuran penuh).
+
+## Deploy & pindah VM
+
+Seluruh engine ada di folder ini saja — pindah VM/PaaS tidak perlu
+membangun ulang. Lihat [docs/DEPLOY.md](docs/DEPLOY.md) untuk checklist
+deploy (termasuk PaaS), dan `./scripts/package.sh` untuk membuat tarball
+portabel berisi semua kode + konfigurasi. UI converter dibangun terpisah
+dan terhubung ke engine ini hanya lewat HTTP API (CORS + `API_KEY`
+didukung).
