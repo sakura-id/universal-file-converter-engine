@@ -1,0 +1,278 @@
+"""HTTP API for the converter engine (standard library only).
+
+Endpoints
+---------
+GET  /health                 service + topology summary
+GET  /stats                  live state of all 6 engines and 30 workers
+GET  /formats                known formats, categories, blocked audio/video
+POST /convert                synchronous: upload, wait (queued if busy),
+                             download the converted file in the response
+POST /jobs                   asynchronous: upload, get a job id immediately
+GET  /jobs/{id}              job status incl. queue position/engine/worker
+GET  /jobs/{id}/download     converted file once the job is done
+
+Uploads are accepted either as multipart/form-data (fields: ``file`` and
+``to``) or as a raw body with query parameters
+(``POST /convert?filename=report.docx&to=pdf``).
+
+When all 180 job slots (6 engines x 30) are busy, further requests wait in
+the FIFO queue automatically -- for /convert the HTTP request simply takes
+longer, for /jobs the job reports status "queued" with its position.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+
+from .converters import ConversionError
+from .engine import EnginePool
+from .formats import (
+    AUDIO_EXTENSIONS,
+    CATEGORIES,
+    VIDEO_EXTENSIONS,
+    all_known_extensions,
+    is_blocked,
+    mime_of,
+    normalize_extension,
+)
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "100")) * 1024 * 1024
+API_KEY = os.environ.get("API_KEY", "")
+
+
+class ConverterService:
+    """Owns the asyncio loop + EnginePool behind the HTTP server."""
+
+    def __init__(self, data_dir: Path = DATA_DIR) -> None:
+        self.data_dir = Path(data_dir)
+        self.jobs_dir = self.data_dir / "jobs"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.pool = EnginePool(
+            engine_count=int(os.environ.get("ENGINE_COUNT", "6")),
+            workers_per_engine=int(os.environ.get("WORKERS_PER_ENGINE", "5")),
+            jobs_per_engine=int(os.environ.get("JOBS_PER_ENGINE", "30")),
+        )
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+        asyncio.run_coroutine_threadsafe(self.pool.start(), self.loop).result(30)
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def submit(self, filename: str, content: bytes, target_ext: str, wait: bool):
+        safe_name = Path(filename).name or "upload"
+        job_dir = self.jobs_dir / uuid.uuid4().hex[:16]
+        job_dir.mkdir(parents=True, exist_ok=True)
+        source = job_dir / safe_name
+        source.write_bytes(content)
+        stem = safe_name
+        for compound in (".tar.gz", ".tar.bz2", ".tar.xz"):
+            if stem.lower().endswith(compound):
+                stem = stem[: -len(compound)]
+                break
+        else:
+            stem = Path(safe_name).stem or "converted"
+        destination = job_dir / f"{stem}.{target_ext}"
+        coroutine = (
+            self.pool.submit_and_wait(source, destination, target_ext, safe_name)
+            if wait
+            else self.pool.submit(source, destination, target_ext, safe_name)
+        )
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
+
+    def job_dict(self, job) -> dict:
+        return job.to_dict(queue_position=self.pool.queue_position(job))
+
+
+def _parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+    match = re.search(r"boundary=([^;]+)", content_type)
+    if not match:
+        raise ConversionError("multipart/form-data without boundary")
+    boundary = match.group(1).strip().strip('"').encode()
+    fields: dict[str, str] = {}
+    files: dict[str, tuple[str, bytes]] = {}
+    for part in body.split(b"--" + boundary):
+        if not part or part in (b"--", b"--\r\n", b"\r\n"):
+            continue
+        part = part.removeprefix(b"\r\n").removesuffix(b"\r\n").removesuffix(b"--")
+        header, _, payload = part.partition(b"\r\n\r\n")
+        if not _:
+            continue
+        disposition = header.decode("utf-8", errors="replace")
+        name_match = re.search(r'name="([^"]+)"', disposition)
+        if not name_match:
+            continue
+        name = name_match.group(1)
+        filename_match = re.search(r'filename="([^"]*)"', disposition)
+        if filename_match and filename_match.group(1):
+            files[name] = (filename_match.group(1), payload)
+        else:
+            fields[name] = payload.decode("utf-8", errors="replace")
+    return fields, files
+
+
+def make_handler(service: ConverterService):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "UniversalFileConverter/1.0"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            print(f"{self.address_string()} - {format % args}")
+
+        # -- helpers -------------------------------------------------------
+        def _send_json(self, payload: dict, status: int = 200) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_file(self, path: Path, download_name: str, ext: str) -> None:
+            data = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime_of(ext))
+            self.send_header(
+                "Content-Disposition",
+                f"attachment; filename*=UTF-8''{quote(download_name)}",
+            )
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authorized(self) -> bool:
+            if not API_KEY:
+                return True
+            return self.headers.get("X-API-Key", "") == API_KEY
+
+        # -- routes --------------------------------------------------------
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path in ("/", "/health"):
+                stats = service.pool.stats()
+                self._send_json({
+                    "service": "universal-file-converter-engine",
+                    "status": "ok",
+                    "engines": stats["engines"],
+                    "workers_per_engine": stats["workers_per_engine"],
+                    "jobs_per_engine": stats["jobs_per_engine"],
+                    "total_concurrency": stats["total_concurrency"],
+                    "active": stats["active"],
+                    "queued": stats["queued"],
+                    "audio_video_supported": False,
+                })
+            elif path == "/stats":
+                self._send_json(service.pool.stats())
+            elif path == "/formats":
+                self._send_json({
+                    "known_extensions": all_known_extensions(),
+                    "categories": {k: sorted(v) for k, v in CATEGORIES.items()},
+                    "blocked_audio": sorted(AUDIO_EXTENSIONS),
+                    "blocked_video": sorted(VIDEO_EXTENSIONS),
+                    "unknown_formats": "accepted via generic fallback converters",
+                })
+            elif match := re.fullmatch(r"/jobs/([0-9a-f]+)(/download)?", path):
+                job = service.pool.get_job(match.group(1))
+                if job is None:
+                    self._send_json({"error": "job not found"}, 404)
+                elif match.group(2):
+                    if job.status != "done" or not job.target_path.exists():
+                        self._send_json(
+                            {"error": f"job is {job.status}", "job": service.job_dict(job)},
+                            409,
+                        )
+                    else:
+                        self._send_file(job.target_path, job.target_path.name, job.target_ext)
+                else:
+                    self._send_json(service.job_dict(job))
+            else:
+                self._send_json({"error": "not found"}, 404)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path not in ("/convert", "/jobs"):
+                self._send_json({"error": "not found"}, 404)
+                return
+            if not self._authorized():
+                self._send_json({"error": "invalid or missing X-API-Key"}, 401)
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                self._send_json({"error": "empty request body"}, 400)
+                return
+            if length > MAX_UPLOAD_BYTES:
+                self._send_json(
+                    {"error": f"file exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"},
+                    413,
+                )
+                return
+            body = self.rfile.read(length)
+            query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+            content_type = self.headers.get("Content-Type", "")
+            try:
+                if content_type.startswith("multipart/form-data"):
+                    fields, files = _parse_multipart(body, content_type)
+                    if "file" not in files:
+                        raise ConversionError("multipart field 'file' is required")
+                    filename, content = files["file"]
+                    target = fields.get("to") or fields.get("target") or query.get("to", "")
+                else:
+                    filename = query.get("filename", "upload.bin")
+                    content = body
+                    target = query.get("to", "")
+                target_ext = normalize_extension(target)
+                if not target_ext:
+                    raise ConversionError("target format is required (field/query 'to')")
+                source_ext = normalize_extension(filename)
+                if is_blocked(source_ext) or is_blocked(target_ext):
+                    raise ConversionError(
+                        "Audio/video files are not supported; this engine "
+                        "converts files only, never audio or video"
+                    )
+                job = service.submit(filename, content, target_ext, wait=(path == "/convert"))
+            except ConversionError as exc:
+                self._send_json({"error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+                return
+
+            if path == "/jobs":
+                self._send_json(service.job_dict(job), 202)
+            elif job.status == "done":
+                self._send_file(job.target_path, job.target_path.name, job.target_ext)
+            else:
+                self._send_json(
+                    {"error": job.error or "conversion failed", "job": service.job_dict(job)},
+                    422,
+                )
+
+    return Handler
+
+
+def serve(host: str = "0.0.0.0", port: int = 8080) -> None:
+    service = ConverterService()
+    server = ThreadingHTTPServer((host, port), make_handler(service))
+    stats = service.pool.stats()
+    print(
+        f"Universal File Converter listening on http://{host}:{port} "
+        f"({stats['engines']} engines x {stats['workers_per_engine']} workers, "
+        f"{stats['jobs_per_engine']} jobs/engine, "
+        f"{stats['total_concurrency']} concurrent, overflow queues FIFO)"
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
