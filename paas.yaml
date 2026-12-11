@@ -1,0 +1,21 @@
+# SB PaaS (paas.sbmedia.my.id) service definition
+name: universal-file-converter-engine
+runtime: python
+start: python app.py
+port: 9202
+healthcheck:
+  path: /health
+  interval: 10
+  timeout: 5
+  retries: 3
+env:
+  ENGINE_COUNT: "6"
+  WORKERS_PER_ENGINE: "5"
+  JOBS_PER_WORKER: "20"
+  JOBS_PER_ENGINE: "100"
+  LIBREOFFICE_CONCURRENCY: "8"
+  PANDOC_CONCURRENCY: "16"
+  MAX_UPLOAD_MB: "100"
+  JOB_TTL_HOURS: "24"
+  CORS_ALLOW_ORIGIN: "*"
+  HOST: "0.0.0.0"

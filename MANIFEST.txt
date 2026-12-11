@@ -1,5 +1,5 @@
 # universal-file-converter-engine — portable bundle manifest
-# packaged: 2026-12-11T19:08:01Z
+# packaged: 2026-12-11T20:16:05Z
 ./.env.example
 ./.github/workflows/ci.yml
 ./.gitignore
@@ -17,6 +17,7 @@
 ./docker-compose.yml
 ./docs/DEPLOY.md
 ./docs/FORGEBASE.md
+./paas.yaml
 ./requirements.txt
 ./scripts/package.sh
 ./tests/test_any_to_any.py
