@@ -38,6 +38,7 @@ class Job:
     target_path: Path
     target_ext: str
     original_name: str = ""
+    client_ip: str = ""  # admission control only, never serialised
     status: str = "queued"  # queued | running | done | failed
     engine: str | None = None
     worker: str | None = None
@@ -191,6 +192,7 @@ class EnginePool:
         target_path: str | Path,
         target_ext: str,
         original_name: str = "",
+        client_ip: str = "",
     ) -> Job:
         """Enqueue a job.  Returns immediately; excess jobs simply queue."""
         if not self._started:
@@ -201,6 +203,7 @@ class EnginePool:
             target_path=Path(target_path),
             target_ext=target_ext.lower().lstrip("."),
             original_name=original_name or Path(source_path).name,
+            client_ip=client_ip,
         )
         self._jobs[job.id] = job
         await self._queue.put(job)
@@ -222,6 +225,15 @@ class EnginePool:
 
     def get_job(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
+
+    def prune_finished(self, cutoff: float) -> list[str]:
+        """Drop finished job records older than cutoff; returns ids."""
+        stale = [job.id for job in self._jobs.values()
+                 if job.status in ("done", "failed")
+                 and (job.finished_at or 0) < cutoff]
+        for job_id in stale:
+            self._jobs.pop(job_id, None)
+        return stale
 
     def queue_position(self, job: Job) -> int | None:
         if job.status != "queued":

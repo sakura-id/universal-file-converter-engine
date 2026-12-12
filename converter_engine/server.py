@@ -37,6 +37,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from .converters import ConversionError
 from .engine import EnginePool
 from .forgebase import ForgeBaseClient
+from .limits import AdmissionControl, api_key_valid, configured_api_keys, cors_origin_allowed
 from .formats import (
     AUDIO_EXTENSIONS,
     CATEGORIES,
@@ -49,9 +50,13 @@ from .formats import (
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "100")) * 1024 * 1024
-API_KEY = os.environ.get("API_KEY", "")
+# API keys: API_KEY and/or comma-separated API_KEYS (rotation). When
+# none is configured auth is off (trusted local use only) -- a public
+# deployment must set one. Keys are server secrets, never in the repo.
+API_KEYS = configured_api_keys()
 # The converter UI is a separate web app calling this engine via API,
-# so CORS is configurable (comma-separated origins, or *).
+# so CORS is configurable: comma-separated exact origins, one-level
+# wildcards (https://*.sbmedia.my.id), or * for fully public.
 CORS_ALLOW_ORIGIN = os.environ.get("CORS_ALLOW_ORIGIN", "*")
 JOB_TTL_HOURS = float(os.environ.get("JOB_TTL_HOURS", "24"))
 
@@ -72,6 +77,7 @@ class ConverterService:
         # one background thread so queued -> running -> done rows land
         # in sequence without slowing the conversion itself.
         self.forgebase = ForgeBaseClient()
+        self.admission = AdmissionControl.from_env()
         self._forgebase_queue: queue.Queue = queue.Queue()
         if self.forgebase.enabled:
             threading.Thread(target=self._forgebase_sync_loop,
@@ -82,7 +88,7 @@ class ConverterService:
             jobs_per_engine=(int(jobs_per_engine_env)
                              if jobs_per_engine_env else None),
             jobs_per_worker=jobs_per_worker,
-            event_hook=self._on_job_event if self.forgebase.enabled else None,
+            event_hook=self._on_job_event,
         )
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -90,6 +96,10 @@ class ConverterService:
         asyncio.run_coroutine_threadsafe(self.pool.start(), self.loop).result(30)
 
     def _on_job_event(self, job) -> None:
+        if job.status in ("done", "failed") and job.client_ip:
+            self.admission.release(job.client_ip)
+        if not self.forgebase.enabled:
+            return
         # Snapshot now: the live job keeps mutating, and the sync
         # thread must record the state this event actually represents.
         self.forgebase.ensure_row_id(job.id)
@@ -124,6 +134,8 @@ class ConverterService:
         import time
 
         cutoff = time.time() - JOB_TTL_HOURS * 3600
+        for job_id in self.pool.prune_finished(cutoff):
+            self.forgebase.forget(job_id)
         try:
             for entry in self.jobs_dir.iterdir():
                 if entry.is_dir() and entry.stat().st_mtime < cutoff:
@@ -131,7 +143,8 @@ class ConverterService:
         except OSError:
             pass
 
-    def submit(self, filename: str, content: bytes, target_ext: str, wait: bool):
+    def submit(self, filename: str, content: bytes, target_ext: str, wait: bool,
+               client_ip: str = ""):
         self._cleanup_old_jobs()
         safe_name = Path(filename).name or "upload"
         job_dir = self.jobs_dir / uuid.uuid4().hex[:16]
@@ -147,9 +160,11 @@ class ConverterService:
             stem = Path(safe_name).stem or "converted"
         destination = job_dir / f"{stem}.{target_ext}"
         coroutine = (
-            self.pool.submit_and_wait(source, destination, target_ext, safe_name)
+            self.pool.submit_and_wait(source, destination, target_ext,
+                                      safe_name, client_ip=client_ip)
             if wait
-            else self.pool.submit(source, destination, target_ext, safe_name)
+            else self.pool.submit(source, destination, target_ext,
+                                  safe_name, client_ip=client_ip)
         )
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
 
@@ -200,12 +215,12 @@ def make_handler(service: ConverterService):
             allowed = [o.strip() for o in CORS_ALLOW_ORIGIN.split(",")]
             if "*" in allowed:
                 self.send_header("Access-Control-Allow-Origin", "*")
-            elif origin and origin in allowed:
+            elif cors_origin_allowed(origin, allowed):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers",
-                             "Content-Type, X-API-Key")
+                             "Content-Type, X-API-Key, Authorization")
             self.send_header("Access-Control-Expose-Headers",
                              "Content-Disposition, X-Forgebase-Job-Id")
 
@@ -215,10 +230,13 @@ def make_handler(service: ConverterService):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _send_json(self, payload: dict, status: int = 200) -> None:
+        def _send_json(self, payload: dict, status: int = 200,
+                       headers: dict | None = None) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
             self._cors_headers()
+            for name, value in (headers or {}).items():
+                self.send_header(name, str(value))
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -243,9 +261,23 @@ def make_handler(service: ConverterService):
             self.wfile.write(data)
 
         def _authorized(self) -> bool:
-            if not API_KEY:
-                return True
-            return self.headers.get("X-API-Key", "") == API_KEY
+            presented = self.headers.get("X-API-Key", "")
+            if not presented:
+                auth = self.headers.get("Authorization", "")
+                if auth.lower().startswith("bearer "):
+                    presented = auth[7:].strip()
+            return api_key_valid(presented, API_KEYS)
+
+        def _client_ip(self) -> str:
+            # Behind Cloudflare Tunnel the real client is in
+            # CF-Connecting-IP; X-Forwarded-For is the generic proxy
+            # header. Direct (non-proxied) callers could spoof these,
+            # which only lets them rotate their own rate-limit bucket.
+            for header in ("CF-Connecting-IP", "X-Forwarded-For"):
+                value = self.headers.get(header, "").split(",")[0].strip()
+                if value:
+                    return value
+            return self.client_address[0]
 
         # -- routes --------------------------------------------------------
         def do_GET(self) -> None:
@@ -264,9 +296,14 @@ def make_handler(service: ConverterService):
                     "active": stats["active"],
                     "queued": stats["queued"],
                     "audio_video_supported": False,
+                    "auth_required": bool(API_KEYS),
+                    "limits": service.admission.status(),
                     "forgebase": service.forgebase.status(),
                 })
             elif path == "/stats":
+                if not self._authorized():
+                    self._send_json({"error": "invalid or missing X-API-Key"}, 401)
+                    return
                 self._send_json(service.pool.stats())
             elif path == "/formats":
                 self._send_json({
@@ -282,6 +319,9 @@ def make_handler(service: ConverterService):
                     "unknown_formats": "accepted via generic fallback converters",
                 })
             elif match := re.fullmatch(r"/jobs/([0-9a-f]+)(/download)?", path):
+                if not self._authorized():
+                    self._send_json({"error": "invalid or missing X-API-Key"}, 401)
+                    return
                 job = service.pool.get_job(match.group(1))
                 if job is None:
                     self._send_json({"error": "job not found"}, 404)
@@ -318,10 +358,22 @@ def make_handler(service: ConverterService):
                     413,
                 )
                 return
-            body = self.rfile.read(length)
-            query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-            content_type = self.headers.get("Content-Type", "")
+            # Admission before the body is read: rejected requests
+            # never cost memory. The slot is released by the
+            # job-finished event, or below if no job was created.
+            client_ip = self._client_ip()
+            stats = service.pool.stats()
+            admitted, reason, retry_after = service.admission.reserve(
+                client_ip, inflight_jobs=stats["queued"] + stats["active"])
+            if not admitted:
+                self._send_json({"error": reason}, 429,
+                                headers={"Retry-After": retry_after})
+                return
+            job_created = False
             try:
+                body = self.rfile.read(length)
+                query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                content_type = self.headers.get("Content-Type", "")
                 if content_type.startswith("multipart/form-data"):
                     fields, files = _parse_multipart(body, content_type)
                     if "file" not in files:
@@ -341,13 +393,19 @@ def make_handler(service: ConverterService):
                         "Audio/video files are not supported; this engine "
                         "converts files only, never audio or video"
                     )
-                job = service.submit(filename, content, target_ext, wait=(path == "/convert"))
+                job = service.submit(filename, content, target_ext,
+                                     wait=(path == "/convert"),
+                                     client_ip=client_ip)
+                job_created = True
             except ConversionError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
             except Exception as exc:
                 self._send_json({"error": f"{type(exc).__name__}: {exc}"}, 500)
                 return
+            finally:
+                if not job_created:
+                    service.admission.release(client_ip)
 
             if path == "/jobs":
                 self._send_json(service.job_dict(job), 202)

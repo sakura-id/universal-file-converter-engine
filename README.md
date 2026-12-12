@@ -121,7 +121,11 @@ python -m converter_engine formats
 | `JOBS_PER_ENGINE` | `100` | job bersamaan per engine |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | alamat API |
 | `MAX_UPLOAD_MB` | `100` | batas ukuran upload |
-| `API_KEY` | _(kosong)_ | bila diisi, wajib header `X-API-Key` |
+| `API_KEY` / `API_KEYS` | _(kosong)_ | bila diisi, wajib header `X-API-Key` (atau `Authorization: Bearer`) untuk convert/jobs/stats; `API_KEYS` beberapa kunci dipisah koma untuk rotasi. Deploy publik wajib mengisi |
+| `RATE_LIMIT_PER_MINUTE` | `60` | batas request konversi per IP per menit (0 = mati), kelebihan dijawab 429 + `Retry-After` |
+| `MAX_CONCURRENT_PER_IP` | `10` | job bersamaan maksimum per IP |
+| `MAX_INFLIGHT_JOBS` | `500` | job antri+jalan maksimum global sebelum 429 |
+| `CORS_ALLOW_ORIGIN` | `*` | origin browser yang diizinkan: daftar persis, wildcard satu tingkat `https://*.sbmedia.my.id`, atau `*` |
 | `DATA_DIR` | `data` | folder penyimpanan job |
 | `FORGEBASE_SERVICE_KEY` | _(kosong)_ | kunci service ForgeBase (`fbk_...`); bila diisi, tiap job dicatat ke tabel `conversion_jobs` dan hasil diunggah ke bucket `conversion_files` + signed URL. Rahasia server, jangan pernah masuk repo/browser |
 | `FORGEBASE_URL` / `FORGEBASE_PUBLIC_URL` | `https://forgebase.sbmedia.my.id` | alamat API yang dipanggil engine / alamat publik untuk URL unduhan |

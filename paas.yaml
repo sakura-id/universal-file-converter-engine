@@ -10,15 +10,25 @@ healthcheck:
   retries: 3
 env:
   PORT: "9202"
-  ENGINE_COUNT: "6"
+  # Deployment topology for THIS VM (4 CPU / 8 GB, shared with the
+  # PaaS and ForgeBase): 2 x 5 x 4 = 40 concurrent jobs, heavyweight
+  # LibreOffice capped at 3 processes. The code defaults (6x5x20=600)
+  # are for a dedicated big box / Docker; do not raise these here
+  # without raising the VM first.
+  ENGINE_COUNT: "2"
   WORKERS_PER_ENGINE: "5"
-  JOBS_PER_WORKER: "20"
-  JOBS_PER_ENGINE: "100"
-  LIBREOFFICE_CONCURRENCY: "8"
-  PANDOC_CONCURRENCY: "16"
+  JOBS_PER_WORKER: "4"
+  JOBS_PER_ENGINE: "20"
+  LIBREOFFICE_CONCURRENCY: "3"
+  PANDOC_CONCURRENCY: "6"
   MAX_UPLOAD_MB: "100"
   JOB_TTL_HOURS: "24"
-  CORS_ALLOW_ORIGIN: "*"
+  # Admission control. API_KEY itself is a secret set in the PaaS
+  # dashboard env, never in this repo.
+  RATE_LIMIT_PER_MINUTE: "60"
+  MAX_CONCURRENT_PER_IP: "8"
+  MAX_INFLIGHT_JOBS: "200"
+  CORS_ALLOW_ORIGIN: "https://*.sbmedia.my.id,https://sbmedia.my.id"
   HOST: "0.0.0.0"
   # ForgeBase sync: the service key itself is set in the PaaS
   # dashboard env (secret), never in this repo.
