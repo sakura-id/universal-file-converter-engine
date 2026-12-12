@@ -97,6 +97,13 @@ curl -F file=@foto.png -F to=webp http://localhost:8080/jobs
 curl http://localhost:8080/jobs/<id>
 curl http://localhost:8080/jobs/<id>/download -o foto.webp
 
+# Upload dulu, convert kemudian (ala converter umumnya):
+# file tersimpan di engine, request convert hanya menyebut upload_id
+curl -F file=@laporan.docx http://localhost:8080/uploads
+# -> {"upload_id": "...", "filename": "laporan.docx", "size": ...}
+curl -F upload_id=<id> -F to=pdf http://localhost:8080/convert -o laporan.pdf
+# PDF tools juga menerima upload_ids=<id1>,<id2> sebagai pengganti file
+
 # PDF tools (ala iLovePDF): gabung, pisah, ambil halaman, putar, hapus halaman
 # Urutan file merge = urutan upload (field 'files' diulang)
 curl -F files=@bab1.pdf -F files=@bab2.pdf http://localhost:8080/pdf/merge -o buku.pdf

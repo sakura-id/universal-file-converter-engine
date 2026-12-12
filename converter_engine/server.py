@@ -16,6 +16,13 @@ POST /pdf/split              split a PDF: mode=all|every|ranges|extract,
 POST /pdf/rotate             rotate pages (degrees=90|180|270, pages=spec)
 POST /pdf/remove-pages       delete pages (pages='2,5-7')
 POST /pdf/info               page count + metadata for a split picker
+POST /uploads                stage one file first (multipart 'file');
+                             returns an upload_id the calls above accept
+                             as upload_id / upload_ids instead of file
+                             bytes, so uploading and converting are two
+                             separate steps like mainstream converters
+GET  /uploads/{id}           staged-upload metadata
+DELETE /uploads/{id}         discard a staged upload
 
 Uploads are accepted either as multipart/form-data (fields: ``file`` and
 ``to``) or as a raw body with query parameters
@@ -84,6 +91,8 @@ class ConverterService:
         self.data_dir = Path(data_dir)
         self.jobs_dir = self.data_dir / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.uploads_dir = self.data_dir / "uploads"
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
         workers = int(os.environ.get("WORKERS_PER_ENGINE", "5"))
         jobs_per_worker = int(os.environ.get("JOBS_PER_WORKER", "20"))
         jobs_per_engine_env = os.environ.get("JOBS_PER_ENGINE")
@@ -152,12 +161,66 @@ class ConverterService:
         cutoff = time.time() - JOB_TTL_HOURS * 3600
         for job_id in self.pool.prune_finished(cutoff):
             self.forgebase.forget(job_id)
-        try:
-            for entry in self.jobs_dir.iterdir():
-                if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                    shutil.rmtree(entry, ignore_errors=True)
-        except OSError:
-            pass
+        for base in (self.jobs_dir, self.uploads_dir):
+            try:
+                for entry in base.iterdir():
+                    if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
+
+    # -- staged uploads ---------------------------------------------------
+    # Mainstream converters upload first, convert second: the browser
+    # shows real upload progress, then the convert request itself is a
+    # tiny form naming the upload_id, so converting never waits on the
+    # file transfer again. Staged files live under DATA_DIR/uploads
+    # and are pruned with the same TTL as job results.
+    def store_upload(self, filename: str, content: bytes) -> dict:
+        import time as _time
+
+        self._cleanup_old_jobs()
+        upload_id = uuid.uuid4().hex
+        safe_name = Path(filename).name or "upload"
+        upload_dir = self.uploads_dir / upload_id
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        (upload_dir / safe_name).write_bytes(content)
+        meta = {
+            "upload_id": upload_id,
+            "filename": safe_name,
+            "size": len(content),
+            "extension": normalize_extension(safe_name) or None,
+            "uploaded_at": _time.time(),
+            "expires_in_hours": JOB_TTL_HOURS,
+        }
+        (upload_dir / "meta.json").write_text(
+            json.dumps(meta), encoding="utf-8")
+        return meta
+
+    def load_upload(self, upload_id: str) -> tuple[dict, Path]:
+        if not re.fullmatch(r"[0-9a-f]{32}", upload_id or ""):
+            raise ConversionError("invalid upload_id")
+        upload_dir = self.uploads_dir / upload_id
+        meta_file = upload_dir / "meta.json"
+        if not meta_file.is_file():
+            raise ConversionError(
+                "upload not found or expired; please upload the file again")
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        path = upload_dir / Path(meta["filename"]).name
+        if not path.is_file():
+            raise ConversionError(
+                "upload not found or expired; please upload the file again")
+        return meta, path
+
+    def delete_upload(self, upload_id: str) -> bool:
+        import shutil
+
+        if not re.fullmatch(r"[0-9a-f]{32}", upload_id or ""):
+            return False
+        upload_dir = self.uploads_dir / upload_id
+        if not upload_dir.is_dir():
+            return False
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        return True
 
     def submit(self, filename: str, content: bytes, target_ext: str, wait: bool,
                client_ip: str = ""):
@@ -394,7 +457,7 @@ def make_handler(service: ConverterService):
             elif cors_origin_allowed(origin, allowed):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers",
                              "Content-Type, X-API-Key, Authorization")
             self.send_header("Access-Control-Expose-Headers",
@@ -479,6 +542,7 @@ def make_handler(service: ConverterService):
                     "audio_video_supported": False,
                     "pdf_tools": ["merge", "split", "extract", "rotate",
                                   "remove-pages", "info"],
+                    "staged_uploads": True,
                     "auth_required": bool(API_KEYS),
                     "limits": service.admission.status(),
                     "forgebase": service.forgebase.status(),
@@ -501,6 +565,16 @@ def make_handler(service: ConverterService):
                     "blocked_video": sorted(VIDEO_EXTENSIONS),
                     "unknown_formats": "accepted via generic fallback converters",
                 })
+            elif match := re.fullmatch(r"/uploads/([0-9a-f]{32})", path):
+                if not self._authorized(public_ok=True):
+                    self._send_json({"error": "invalid or missing X-API-Key"}, 401)
+                    return
+                try:
+                    meta, _path = service.load_upload(match.group(1))
+                except ConversionError as exc:
+                    self._send_json({"error": str(exc)}, 404)
+                    return
+                self._send_json(meta)
             elif match := re.fullmatch(r"/jobs/([0-9a-f]+)(/download)?", path):
                 if not self._authorized():
                     self._send_json({"error": "invalid or missing X-API-Key"}, 401)
@@ -522,11 +596,26 @@ def make_handler(service: ConverterService):
             else:
                 self._send_json({"error": "not found"}, 404)
 
+        def do_DELETE(self) -> None:
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            match = re.fullmatch(r"/uploads/([0-9a-f]{32})", path)
+            if not match:
+                self._send_json({"error": "not found"}, 404)
+                return
+            if not self._authorized(public_ok=True):
+                self._send_json({"error": "invalid or missing X-API-Key"}, 401)
+                return
+            if service.delete_upload(match.group(1)):
+                self._send_json({"deleted": True})
+            else:
+                self._send_json({"error": "upload not found"}, 404)
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            if path not in ("/convert", "/jobs", "/pdf/merge", "/pdf/split",
-                            "/pdf/rotate", "/pdf/remove-pages", "/pdf/info"):
+            if path not in ("/convert", "/jobs", "/uploads", "/pdf/merge",
+                            "/pdf/split", "/pdf/rotate",
+                            "/pdf/remove-pages", "/pdf/info"):
                 self._send_json({"error": "not found"}, 404)
                 return
             if not self._authorized(public_ok=(path != "/jobs")):
@@ -557,26 +646,54 @@ def make_handler(service: ConverterService):
                 return
             job_created = False
             pdf_result = None
+            upload_result = None
             try:
                 body = self.rfile.read(length)
                 query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
                 content_type = self.headers.get("Content-Type", "")
+                if path == "/uploads":
+                    if not content_type.startswith("multipart/form-data"):
+                        raise ConversionError(
+                            "uploads need multipart/form-data with a 'file'")
+                    _fields, uploads = _parse_multipart_multi(body, content_type)
+                    if not uploads:
+                        raise ConversionError("multipart field 'file' is required")
+                    _field, filename, content = uploads[0]
+                    upload_result = service.store_upload(filename, content)
+                    raise _PdfToolDone
                 if path.startswith("/pdf/"):
                     if not content_type.startswith("multipart/form-data"):
                         raise ConversionError(
-                            "PDF tools need multipart/form-data uploads")
+                            "PDF tools need multipart/form-data")
                     fields, uploads = _parse_multipart_multi(body, content_type)
-                    pdf_result = service.pdf_tool(
-                        path, uploads, {**query, **fields})
+                    merged_fields = {**query, **fields}
+                    staged = (merged_fields.get("upload_ids")
+                              or merged_fields.get("upload_id") or "")
+                    if staged:
+                        # Files were uploaded first; this request only
+                        # names them, no file bytes travel again.
+                        uploads = []
+                        for upload_id in staged.split(","):
+                            meta, staged_path = service.load_upload(
+                                upload_id.strip())
+                            uploads.append(("files", meta["filename"],
+                                            staged_path.read_bytes()))
+                    pdf_result = service.pdf_tool(path, uploads, merged_fields)
                     # Synchronous tool: the admission slot is released
                     # by the finally below, like a pre-job failure.
                     raise _PdfToolDone
                 if content_type.startswith("multipart/form-data"):
                     fields, files = _parse_multipart(body, content_type)
-                    if "file" not in files:
-                        raise ConversionError("multipart field 'file' is required")
-                    filename, content = files["file"]
                     target = fields.get("to") or fields.get("target") or query.get("to", "")
+                    if "file" in files:
+                        filename, content = files["file"]
+                    elif fields.get("upload_id") or query.get("upload_id"):
+                        meta, staged_path = service.load_upload(
+                            fields.get("upload_id") or query["upload_id"])
+                        filename, content = meta["filename"], staged_path.read_bytes()
+                    else:
+                        raise ConversionError(
+                            "multipart field 'file' or 'upload_id' is required")
                 else:
                     filename = query.get("filename", "upload.bin")
                     content = body
@@ -606,7 +723,9 @@ def make_handler(service: ConverterService):
                 if not job_created:
                     service.admission.release(client_ip)
 
-            if pdf_result is not None:
+            if upload_result is not None:
+                self._send_json(upload_result, 201)
+            elif pdf_result is not None:
                 kind, payload, result_path, download, ext = pdf_result
                 if kind == "json":
                     self._send_json(payload)
