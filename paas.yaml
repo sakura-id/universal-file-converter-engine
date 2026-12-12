@@ -9,6 +9,7 @@ healthcheck:
   timeout: 5
   retries: 3
 env:
+  PORT: "9202"
   ENGINE_COUNT: "6"
   WORKERS_PER_ENGINE: "5"
   JOBS_PER_WORKER: "20"
