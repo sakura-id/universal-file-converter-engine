@@ -44,7 +44,13 @@ from . import pdftools
 from .converters import ConversionError
 from .engine import EnginePool, Job
 from .forgebase import ForgeBaseClient
-from .limits import AdmissionControl, api_key_valid, configured_api_keys, cors_origin_allowed
+from .limits import (
+    AdmissionControl,
+    api_key_valid,
+    configured_api_keys,
+    configured_public_api_keys,
+    cors_origin_allowed,
+)
 from .formats import (
     AUDIO_EXTENSIONS,
     CATEGORIES,
@@ -61,6 +67,9 @@ MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "100")) * 1024 * 1024
 # none is configured auth is off (trusted local use only) -- a public
 # deployment must set one. Keys are server secrets, never in the repo.
 API_KEYS = configured_api_keys()
+# Scoped keys for the public web UI (visible in browser JS by design):
+# conversions + PDF tools only, never stats or job reads.
+PUBLIC_API_KEYS = configured_public_api_keys()
 # The converter UI is a separate web app calling this engine via API,
 # so CORS is configurable: comma-separated exact origins, one-level
 # wildcards (https://*.sbmedia.my.id), or * for fully public.
@@ -427,13 +436,18 @@ def make_handler(service: ConverterService):
             self.end_headers()
             self.wfile.write(data)
 
-        def _authorized(self) -> bool:
+        def _authorized(self, public_ok: bool = False) -> bool:
             presented = self.headers.get("X-API-Key", "")
             if not presented:
                 auth = self.headers.get("Authorization", "")
                 if auth.lower().startswith("bearer "):
                     presented = auth[7:].strip()
-            return api_key_valid(presented, API_KEYS)
+            if not API_KEYS and not PUBLIC_API_KEYS:
+                return True  # auth off: trusted local deployment
+            if API_KEYS and api_key_valid(presented, API_KEYS):
+                return True
+            return public_ok and bool(PUBLIC_API_KEYS) and \
+                api_key_valid(presented, PUBLIC_API_KEYS)
 
         def _client_ip(self) -> str:
             # Behind Cloudflare Tunnel the real client is in
@@ -515,7 +529,7 @@ def make_handler(service: ConverterService):
                             "/pdf/rotate", "/pdf/remove-pages", "/pdf/info"):
                 self._send_json({"error": "not found"}, 404)
                 return
-            if not self._authorized():
+            if not self._authorized(public_ok=(path != "/jobs")):
                 self._send_json({"error": "invalid or missing X-API-Key"}, 401)
                 return
             length = int(self.headers.get("Content-Length") or 0)

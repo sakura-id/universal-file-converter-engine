@@ -87,3 +87,11 @@ class AdmissionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublicKeyTest(unittest.TestCase):
+    def test_public_keys_parsed_separately(self):
+        from converter_engine.limits import configured_public_api_keys
+        keys = configured_public_api_keys(
+            {"PUBLIC_API_KEYS": "web-1, web-2 ,web-1"})
+        self.assertEqual(keys, ["web-1", "web-2"])

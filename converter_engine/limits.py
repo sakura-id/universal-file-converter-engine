@@ -5,7 +5,11 @@ reachable from the internet, so three independent brakes protect the
 box it shares with other services:
 
 - an API key (``API_KEY``, or several comma-separated ``API_KEYS``
-  for rotation) required on every conversion/job/stats request;
+  for rotation) required on every conversion/job/stats request.
+  ``PUBLIC_API_KEYS`` holds scoped keys for a public web UI: a key
+  shipped in browser JavaScript is visible to everyone, so it may
+  only run conversions and PDF tools -- never read stats or other
+  people's jobs -- and stays bound by the rate limits below;
 - a per-client-IP rate limit plus a per-IP concurrent-job cap, so one
   caller cannot monopolise the workers;
 - a global in-flight (queued + running) cap, so overload answers ``429`` immediately instead
@@ -31,6 +35,17 @@ def configured_api_keys(environ: dict[str, str] | None = None) -> list[str]:
     if single:
         keys.append(single)
     for key in (env.get("API_KEYS") or "").split(","):
+        key = key.strip()
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def configured_public_api_keys(
+        environ: dict[str, str] | None = None) -> list[str]:
+    env = os.environ if environ is None else environ
+    keys = []
+    for key in (env.get("PUBLIC_API_KEYS") or "").split(","):
         key = key.strip()
         if key and key not in keys:
             keys.append(key)

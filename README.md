@@ -139,6 +139,7 @@ python -m converter_engine formats
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | alamat API |
 | `MAX_UPLOAD_MB` | `100` | batas ukuran upload |
 | `API_KEY` / `API_KEYS` | _(kosong)_ | bila diisi, wajib header `X-API-Key` (atau `Authorization: Bearer`) untuk convert/jobs/stats/pdf-tools; `API_KEYS` beberapa kunci dipisah koma untuk rotasi. Deploy publik wajib mengisi |
+| `PUBLIC_API_KEYS` | _(kosong)_ | kunci terbatas untuk web publik (terlihat di JS browser): hanya convert + PDF tools, tidak bisa stats/job orang, tetap kena rate limit |
 | `RATE_LIMIT_PER_MINUTE` | `60` | batas request konversi per IP per menit (0 = mati), kelebihan dijawab 429 + `Retry-After` |
 | `MAX_CONCURRENT_PER_IP` | `10` | job bersamaan maksimum per IP |
 | `MAX_INFLIGHT_JOBS` | `500` | job antri+jalan maksimum global sebelum 429 |
