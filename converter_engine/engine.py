@@ -107,6 +107,10 @@ class Engine:
 
 
 ConvertFn = Callable[[Path, Path, str], dict[str, Any]]
+# Called with the job on every state change (queued/running/done/failed).
+# Must return quickly and never raise into the pool: observers such as
+# the ForgeBase sync dispatch their real work to their own thread.
+JobEventHook = Callable[[Job], None]
 
 
 class EnginePool:
@@ -120,6 +124,7 @@ class EnginePool:
         jobs_per_engine: int | None = None,
         jobs_per_worker: int = JOBS_PER_WORKER,
         convert_fn: ConvertFn = convert_file,
+        event_hook: JobEventHook | None = None,
     ) -> None:
         if jobs_per_engine is None:
             jobs_per_engine = workers_per_engine * jobs_per_worker
@@ -131,6 +136,7 @@ class EnginePool:
         self.jobs_per_worker = jobs_per_engine // workers_per_engine
         self.total_concurrency = engine_count * jobs_per_engine
         self._convert_fn = convert_fn
+        self._event_hook = event_hook
 
         self.engines: list[Engine] = []
         for e in range(1, engine_count + 1):
@@ -198,7 +204,16 @@ class EnginePool:
         )
         self._jobs[job.id] = job
         await self._queue.put(job)
+        self._emit(job)
         return job
+
+    def _emit(self, job: Job) -> None:
+        if self._event_hook is None:
+            return
+        try:
+            self._event_hook(job)
+        except Exception:
+            pass  # an observer must never break conversions
 
     async def submit_and_wait(self, *args: Any, **kwargs: Any) -> Job:
         job = await self.submit(*args, **kwargs)
@@ -236,6 +251,7 @@ class EnginePool:
         self.max_active_observed = max(
             self.max_active_observed, sum(e.active for e in self.engines)
         )
+        self._emit(job)
         try:
             loop = asyncio.get_running_loop()
             job.result = await loop.run_in_executor(
@@ -258,6 +274,7 @@ class EnginePool:
         finally:
             worker.active -= 1
             job.finished_at = time.time()
+            self._emit(job)
             job._done.set()
 
     # -- introspection -----------------------------------------------------

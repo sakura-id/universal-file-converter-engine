@@ -23,8 +23,10 @@ longer, for /jobs the job reports status "queued" with its position.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
+import queue
 import re
 import threading
 import uuid
@@ -34,6 +36,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from .converters import ConversionError
 from .engine import EnginePool
+from .forgebase import ForgeBaseClient
 from .formats import (
     AUDIO_EXTENSIONS,
     CATEGORIES,
@@ -63,17 +66,54 @@ class ConverterService:
         workers = int(os.environ.get("WORKERS_PER_ENGINE", "5"))
         jobs_per_worker = int(os.environ.get("JOBS_PER_WORKER", "20"))
         jobs_per_engine_env = os.environ.get("JOBS_PER_ENGINE")
+        # ForgeBase sync (conversion_jobs rows + result files). Disabled
+        # unless FORGEBASE_SERVICE_KEY is set; failures never fail a
+        # conversion, they only log. Events are processed in order on
+        # one background thread so queued -> running -> done rows land
+        # in sequence without slowing the conversion itself.
+        self.forgebase = ForgeBaseClient()
+        self._forgebase_queue: queue.Queue = queue.Queue()
+        if self.forgebase.enabled:
+            threading.Thread(target=self._forgebase_sync_loop,
+                             name="forgebase-sync", daemon=True).start()
         self.pool = EnginePool(
             engine_count=int(os.environ.get("ENGINE_COUNT", "6")),
             workers_per_engine=workers,
             jobs_per_engine=(int(jobs_per_engine_env)
                              if jobs_per_engine_env else None),
             jobs_per_worker=jobs_per_worker,
+            event_hook=self._on_job_event if self.forgebase.enabled else None,
         )
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         asyncio.run_coroutine_threadsafe(self.pool.start(), self.loop).result(30)
+
+    def _on_job_event(self, job) -> None:
+        # Snapshot now: the live job keeps mutating, and the sync
+        # thread must record the state this event actually represents.
+        self.forgebase.ensure_row_id(job.id)
+        snapshot = dataclasses.replace(job)
+        position = self.pool.queue_position(job)
+        self._forgebase_queue.put((snapshot, position))
+
+    def _forgebase_sync_loop(self) -> None:
+        while True:
+            job, position = self._forgebase_queue.get()
+            try:
+                if job.status == "done":
+                    meta = self.forgebase.upload_result(job)
+                    if meta:
+                        job.result = {**(job.result or {}),
+                                      "forgebase": meta}
+                        live = self.pool.get_job(job.id)
+                        if live is not None and live.result is not None:
+                            live.result["forgebase"] = meta
+                self.forgebase.record_job(job, queue_position=position)
+            except Exception as exc:  # sync must never kill the loop
+                print(f"[forgebase] sync error: {exc}", flush=True)
+            finally:
+                self._forgebase_queue.task_done()
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self.loop)
@@ -114,7 +154,10 @@ class ConverterService:
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
 
     def job_dict(self, job) -> dict:
-        return job.to_dict(queue_position=self.pool.queue_position(job))
+        payload = job.to_dict(queue_position=self.pool.queue_position(job))
+        if self.forgebase.enabled:
+            payload["forgebase_job_id"] = self.forgebase.row_id(job.id)
+        return payload
 
 
 def _parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
@@ -164,7 +207,7 @@ def make_handler(service: ConverterService):
             self.send_header("Access-Control-Allow-Headers",
                              "Content-Type, X-API-Key")
             self.send_header("Access-Control-Expose-Headers",
-                             "Content-Disposition")
+                             "Content-Disposition, X-Forgebase-Job-Id")
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
@@ -181,10 +224,15 @@ def make_handler(service: ConverterService):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, path: Path, download_name: str, ext: str) -> None:
+        def _send_file(self, path: Path, download_name: str, ext: str,
+                       job=None) -> None:
             data = path.read_bytes()
             self.send_response(200)
             self._cors_headers()
+            if job is not None and service.forgebase.enabled:
+                row_id = service.forgebase.row_id(job.id)
+                if row_id:
+                    self.send_header("X-Forgebase-Job-Id", row_id)
             self.send_header("Content-Type", mime_of(ext))
             self.send_header(
                 "Content-Disposition",
@@ -216,6 +264,7 @@ def make_handler(service: ConverterService):
                     "active": stats["active"],
                     "queued": stats["queued"],
                     "audio_video_supported": False,
+                    "forgebase": service.forgebase.status(),
                 })
             elif path == "/stats":
                 self._send_json(service.pool.stats())
@@ -243,7 +292,8 @@ def make_handler(service: ConverterService):
                             409,
                         )
                     else:
-                        self._send_file(job.target_path, job.target_path.name, job.target_ext)
+                        self._send_file(job.target_path, job.target_path.name,
+                                        job.target_ext, job=job)
                 else:
                     self._send_json(service.job_dict(job))
             else:
@@ -302,7 +352,8 @@ def make_handler(service: ConverterService):
             if path == "/jobs":
                 self._send_json(service.job_dict(job), 202)
             elif job.status == "done":
-                self._send_file(job.target_path, job.target_path.name, job.target_ext)
+                self._send_file(job.target_path, job.target_path.name,
+                                        job.target_ext, job=job)
             else:
                 self._send_json(
                     {"error": job.error or "conversion failed", "job": service.job_dict(job)},

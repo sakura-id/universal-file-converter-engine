@@ -20,3 +20,9 @@ env:
   JOB_TTL_HOURS: "24"
   CORS_ALLOW_ORIGIN: "*"
   HOST: "0.0.0.0"
+  # ForgeBase sync: the service key itself is set in the PaaS
+  # dashboard env (secret), never in this repo.
+  FORGEBASE_PROJECT_REF: "universal-file-converter"
+  FORGEBASE_BUCKET: "conversion_files"
+  FORGEBASE_PUBLIC_URL: "https://forgebase.sbmedia.my.id"
+  FORGEBASE_RESULT_TTL_DAYS: "1"

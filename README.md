@@ -123,6 +123,9 @@ python -m converter_engine formats
 | `MAX_UPLOAD_MB` | `100` | batas ukuran upload |
 | `API_KEY` | _(kosong)_ | bila diisi, wajib header `X-API-Key` |
 | `DATA_DIR` | `data` | folder penyimpanan job |
+| `FORGEBASE_SERVICE_KEY` | _(kosong)_ | kunci service ForgeBase (`fbk_...`); bila diisi, tiap job dicatat ke tabel `conversion_jobs` dan hasil diunggah ke bucket `conversion_files` + signed URL. Rahasia server, jangan pernah masuk repo/browser |
+| `FORGEBASE_URL` / `FORGEBASE_PUBLIC_URL` | `https://forgebase.sbmedia.my.id` | alamat API yang dipanggil engine / alamat publik untuk URL unduhan |
+| `FORGEBASE_PROJECT_REF` / `FORGEBASE_BUCKET` | `universal-file-converter` / `conversion_files` | proyek dan bucket ForgeBase tujuan |
 
 ## Struktur kode
 
