@@ -1,6 +1,7 @@
 import asyncio
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -57,8 +58,14 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
             await pool.stop()
 
     async def test_full_size_pool_accepts_more_than_600_jobs(self):
+        # Block every conversion until released: with a plain sleep the
+        # first jobs finish while the 650 submits are still running on
+        # a busy machine, the queue drains, and the queued assertion
+        # flakes. The event makes the overflow deterministic.
+        release = threading.Event()
+
         def fast_convert(source, destination, target_ext):
-            time.sleep(0.2)
+            release.wait(timeout=30)
             Path(destination).write_text("done", encoding="utf-8")
             return {"strategy": "test"}
 
@@ -76,9 +83,11 @@ class QueueTest(unittest.IsolatedAsyncioTestCase):
                 stats = pool.stats()
                 self.assertLessEqual(stats["active"], 600)
                 self.assertGreaterEqual(stats["queued"], 1)
+                release.set()
                 await asyncio.gather(*(job._done.wait() for job in jobs))
                 self.assertTrue(all(job.status == "done" for job in jobs))
         finally:
+            release.set()
             await pool.stop()
 
 

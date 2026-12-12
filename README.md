@@ -97,6 +97,21 @@ curl -F file=@foto.png -F to=webp http://localhost:8080/jobs
 curl http://localhost:8080/jobs/<id>
 curl http://localhost:8080/jobs/<id>/download -o foto.webp
 
+# PDF tools (ala iLovePDF): gabung, pisah, ambil halaman, putar, hapus halaman
+# Urutan file merge = urutan upload (field 'files' diulang)
+curl -F files=@bab1.pdf -F files=@bab2.pdf http://localhost:8080/pdf/merge -o buku.pdf
+# Pisah: tiap halaman jadi file sendiri (zip), per rentang, per N halaman,
+# atau ambil halaman tertentu jadi satu PDF (mode=extract)
+curl -F file=@buku.pdf -F mode=all http://localhost:8080/pdf/split -o buku-split.zip
+curl -F file=@buku.pdf -F mode=ranges -F ranges=1-3,4-6 http://localhost:8080/pdf/split -o bagian.zip
+curl -F file=@buku.pdf -F mode=every -F every=10 http://localhost:8080/pdf/split -o bagian.zip
+curl -F file=@buku.pdf -F mode=extract -F ranges=2,5-7 http://localhost:8080/pdf/split -o pilihan.pdf
+curl -F file=@buku.pdf -F degrees=90 -F pages=2 http://localhost:8080/pdf/rotate -o buku-putar.pdf
+curl -F file=@buku.pdf -F pages=2,5-7 http://localhost:8080/pdf/remove-pages -o buku-bersih.pdf
+curl -F file=@buku.pdf http://localhost:8080/pdf/info   # jumlah halaman + metadata
+# Spesifikasi halaman 1-based: '1-3,5,7-' ; PDF berpassword: tambah -F password=...
+# Nama hasil bisa diatur: -F name=hasil.pdf
+
 # Info
 curl http://localhost:8080/health    # ringkasan topologi
 curl http://localhost:8080/stats     # 6 engine, 30 worker, aktif/antri/selesai
@@ -108,6 +123,8 @@ curl http://localhost:8080/formats   # daftar format + audio/video yang diblokir
 ```bash
 python -m converter_engine convert laporan.docx --to pdf
 python -m converter_engine convert data.json data.yaml
+python -m converter_engine merge bab1.pdf bab2.pdf -o buku.pdf
+python -m converter_engine split buku.pdf --mode ranges --ranges 1-3,4-6 -o bagian/
 python -m converter_engine formats
 ```
 
@@ -121,10 +138,12 @@ python -m converter_engine formats
 | `JOBS_PER_ENGINE` | `100` | job bersamaan per engine |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | alamat API |
 | `MAX_UPLOAD_MB` | `100` | batas ukuran upload |
-| `API_KEY` / `API_KEYS` | _(kosong)_ | bila diisi, wajib header `X-API-Key` (atau `Authorization: Bearer`) untuk convert/jobs/stats; `API_KEYS` beberapa kunci dipisah koma untuk rotasi. Deploy publik wajib mengisi |
+| `API_KEY` / `API_KEYS` | _(kosong)_ | bila diisi, wajib header `X-API-Key` (atau `Authorization: Bearer`) untuk convert/jobs/stats/pdf-tools; `API_KEYS` beberapa kunci dipisah koma untuk rotasi. Deploy publik wajib mengisi |
 | `RATE_LIMIT_PER_MINUTE` | `60` | batas request konversi per IP per menit (0 = mati), kelebihan dijawab 429 + `Retry-After` |
 | `MAX_CONCURRENT_PER_IP` | `10` | job bersamaan maksimum per IP |
 | `MAX_INFLIGHT_JOBS` | `500` | job antri+jalan maksimum global sebelum 429 |
+| `PDF_MAX_FILES` | `50` | file maksimum sekali merge (0 = tanpa batas) |
+| `PDF_MAX_PAGES` | `2000` | halaman maksimum yang disentuh satu operasi PDF (0 = tanpa batas) |
 | `CORS_ALLOW_ORIGIN` | `*` | origin browser yang diizinkan: daftar persis, wildcard satu tingkat `https://*.sbmedia.my.id`, atau `*` |
 | `DATA_DIR` | `data` | folder penyimpanan job |
 | `FORGEBASE_SERVICE_KEY` | _(kosong)_ | kunci service ForgeBase (`fbk_...`); bila diisi, tiap job dicatat ke tabel `conversion_jobs` dan hasil diunggah ke bucket `conversion_files` + signed URL. Rahasia server, jangan pernah masuk repo/browser |
@@ -138,6 +157,9 @@ converter_engine/
 ├── formats.py     # registry format + blokir audio/video
 ├── converters.py  # strategi konversi: semantik dulu, fallback generik terakhir
 ├── engine.py      # pool 6 engine × 5 worker × 20 job/worker + antrian FIFO
+├── pdftools.py    # merge/split/extract/rotate/remove-pages/info PDF (pypdf)
+├── limits.py      # API key, CORS wildcard, rate limit + admission control
+├── forgebase.py   # pencatatan job + hasil ke ForgeBase (opsional)
 ├── server.py      # HTTP API (standard library saja)
 └── cli.py         # CLI convert/serve/formats
 tests/             # unit test converter + topologi/antrian engine

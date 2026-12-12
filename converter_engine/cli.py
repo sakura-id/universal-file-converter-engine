@@ -3,6 +3,9 @@
     python -m converter_engine serve [--host 0.0.0.0] [--port 8080]
     python -m converter_engine convert INPUT OUTPUT
     python -m converter_engine convert INPUT --to pdf [-o OUTPUT]
+    python -m converter_engine merge A.pdf B.pdf [-o merged.pdf]
+    python -m converter_engine split INPUT.pdf [--mode all|every|ranges|extract]
+                               [--ranges 1-3,5] [--every N] [-o OUTDIR]
     python -m converter_engine formats
 """
 
@@ -13,6 +16,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import pdftools
 from .converters import ConversionError, convert_file
 from .formats import all_known_extensions, extension_of, normalize_extension
 from .server import serve
@@ -32,12 +36,40 @@ def main(argv: list[str] | None = None) -> int:
     convert_parser.add_argument("--to", help="target format, e.g. pdf")
     convert_parser.add_argument("-o", "--output-file")
 
+    merge_parser = sub.add_parser("merge", help="merge PDFs in order")
+    merge_parser.add_argument("inputs", nargs="+")
+    merge_parser.add_argument("-o", "--output-file", default="merged.pdf")
+    merge_parser.add_argument("--password", default="")
+
+    split_parser = sub.add_parser("split", help="split a PDF into parts")
+    split_parser.add_argument("input")
+    split_parser.add_argument("--mode", default="all",
+                              choices=["all", "every", "ranges", "extract"])
+    split_parser.add_argument("--ranges", default="")
+    split_parser.add_argument("--every", type=int, default=1)
+    split_parser.add_argument("-o", "--output-dir", default=".")
+    split_parser.add_argument("--password", default="")
+
     sub.add_parser("formats", help="list known formats")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "serve":
             serve(args.host, args.port)
+            return 0
+        if args.command == "merge":
+            result = pdftools.merge_pdfs(
+                [Path(name) for name in args.inputs],
+                Path(args.output_file), args.password)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        if args.command == "split":
+            parts, result = pdftools.split_pdf(
+                Path(args.input), Path(args.output_dir), mode=args.mode,
+                ranges=args.ranges, every=args.every,
+                password=args.password)
+            result["parts_files"] = [str(part) for part in parts]
+            print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
         if args.command == "formats":
             print(json.dumps(all_known_extensions(), indent=2))

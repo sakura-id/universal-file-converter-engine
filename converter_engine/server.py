@@ -10,6 +10,12 @@ POST /convert                synchronous: upload, wait (queued if busy),
 POST /jobs                   asynchronous: upload, get a job id immediately
 GET  /jobs/{id}              job status incl. queue position/engine/worker
 GET  /jobs/{id}/download     converted file once the job is done
+POST /pdf/merge              merge 2+ PDFs (multipart, repeated 'files')
+POST /pdf/split              split a PDF: mode=all|every|ranges|extract,
+                             ranges='1-3,5,7-', every=N -> zip (or one PDF)
+POST /pdf/rotate             rotate pages (degrees=90|180|270, pages=spec)
+POST /pdf/remove-pages       delete pages (pages='2,5-7')
+POST /pdf/info               page count + metadata for a split picker
 
 Uploads are accepted either as multipart/form-data (fields: ``file`` and
 ``to``) or as a raw body with query parameters
@@ -34,8 +40,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+from . import pdftools
 from .converters import ConversionError
-from .engine import EnginePool
+from .engine import EnginePool, Job
 from .forgebase import ForgeBaseClient
 from .limits import AdmissionControl, api_key_valid, configured_api_keys, cors_origin_allowed
 from .formats import (
@@ -168,6 +175,151 @@ class ConverterService:
         )
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
 
+    # -- PDF tools (merge/split/...) -------------------------------------
+    # Synchronous page surgery on finished PDFs, iLovePDF-style. They
+    # run in the HTTP handler thread under the same admission slot as
+    # a conversion, and are mirrored to ForgeBase as jobs with
+    # engine="pdf-tools" so history/downloads work the same way.
+    pdf_active = 0
+
+    def _record_pdf_job(self, job) -> None:
+        if self.forgebase.enabled:
+            self.forgebase.ensure_row_id(job.id)
+            self._forgebase_queue.put((dataclasses.replace(job), None))
+
+    def pdf_tool(self, endpoint: str, uploads: list, fields: dict):
+        """Run one /pdf/* operation.
+
+        ``uploads`` is [(field, filename, bytes)] in upload order.
+        Returns ("file", job, path, download_name, ext) or
+        ("json", info_dict, None, None, None) for /pdf/info.
+        """
+        import time as _time
+
+        self._cleanup_old_jobs()
+        pdf_uploads = [(name, content) for field, name, content in uploads
+                       if field in ("files", "file")] or \
+                      [(name, content) for _f, name, content in uploads]
+        if not pdf_uploads:
+            raise ConversionError(
+                "multipart file field 'files' (merge) or 'file' is required")
+        job_dir = self.jobs_dir / uuid.uuid4().hex[:16]
+        inputs_dir = job_dir / "inputs"
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        inputs: list[Path] = []
+        used: set[str] = set()
+        for filename, content in pdf_uploads:
+            safe = Path(filename).name or "document.pdf"
+            if not safe.lower().endswith(".pdf"):
+                safe += ".pdf"
+            unique, n = safe, 2
+            while unique in used:
+                unique = f"{Path(safe).stem}-{n}.pdf"
+                n += 1
+            used.add(unique)
+            target = inputs_dir / unique
+            target.write_bytes(content)
+            inputs.append(target)
+        password = fields.get("password", "")
+
+        if endpoint == "/pdf/info":
+            return ("json", pdftools.pdf_info(inputs[0], password),
+                    None, None, None)
+
+        def output_name(default: str, ext: str) -> str:
+            wanted = Path(fields.get("name") or fields.get("output")
+                          or default).name
+            if not wanted.lower().endswith("." + ext):
+                wanted = f"{Path(wanted).stem or Path(default).stem}.{ext}"
+            return wanted
+
+        stem = inputs[0].stem or "document"
+        if endpoint == "/pdf/merge":
+            if fields.get("order") == "name":
+                inputs.sort(key=lambda path: path.name.lower())
+            download = output_name("merged.pdf", "pdf")
+            target_ext = "pdf"
+        elif endpoint == "/pdf/split":
+            mode = (fields.get("mode") or "all").strip().lower()
+            download = output_name(
+                f"{stem}-extract.pdf" if mode == "extract"
+                else f"{stem}-split.zip",
+                "pdf" if mode == "extract" else "zip")
+            target_ext = download.rsplit(".", 1)[-1]
+        elif endpoint == "/pdf/rotate":
+            download = output_name(f"{stem}-rotated.pdf", "pdf")
+            target_ext = "pdf"
+        elif endpoint == "/pdf/remove-pages":
+            download = output_name(f"{stem}-trimmed.pdf", "pdf")
+            target_ext = "pdf"
+        else:  # pragma: no cover - handler restricts paths
+            raise ConversionError(f"unknown PDF tool {endpoint}")
+
+        job = Job(
+            id=uuid.uuid4().hex[:16],
+            source_path=inputs[0],
+            target_path=job_dir / download,
+            target_ext=target_ext,
+            original_name=inputs[0].name,
+            status="running",
+            engine="pdf-tools",
+            worker="pdf-tools",
+            started_at=_time.time(),
+        )
+        self._record_pdf_job(job)
+        self.pdf_active += 1
+        try:
+            if endpoint == "/pdf/merge":
+                info = pdftools.merge_pdfs(inputs, job.target_path, password)
+            elif endpoint == "/pdf/split":
+                try:
+                    every = int(fields.get("every") or 1)
+                except ValueError:
+                    raise ConversionError("'every' must be a number")
+                parts, info = pdftools.split_pdf(
+                    inputs[0], job_dir / "parts",
+                    mode=fields.get("mode") or "all",
+                    ranges=fields.get("ranges") or fields.get("pages") or "",
+                    every=every, password=password)
+                if len(parts) == 1:
+                    # One part (extract, single range): hand back the
+                    # PDF itself instead of a one-file zip.
+                    if target_ext == "zip":
+                        download = output_name(parts[0].name, "pdf")
+                        job.target_ext = target_ext = "pdf"
+                        job.target_path = job_dir / download
+                    parts[0].replace(job.target_path)
+                else:
+                    pdftools.zip_files(parts, job.target_path)
+                info["parts_files"] = [part.name for part in parts]
+            elif endpoint == "/pdf/rotate":
+                try:
+                    degrees = int(fields.get("degrees") or 90)
+                except ValueError:
+                    raise ConversionError("'degrees' must be 90, 180 or 270")
+                info = pdftools.rotate_pdf(
+                    inputs[0], job.target_path, degrees,
+                    pages=fields.get("pages") or "", password=password)
+            else:  # /pdf/remove-pages
+                info = pdftools.remove_pages(
+                    inputs[0], job.target_path,
+                    pages=fields.get("pages") or fields.get("ranges") or "",
+                    password=password)
+        except ConversionError as exc:
+            job.status = "failed"
+            job.error = str(exc)
+            job.finished_at = _time.time()
+            self._record_pdf_job(job)
+            raise
+        finally:
+            self.pdf_active -= 1
+        job.status = "done"
+        job.finished_at = _time.time()
+        job.result = {**info, "output": download,
+                      "size": job.target_path.stat().st_size}
+        self._record_pdf_job(job)
+        return ("file", job, job.target_path, download, target_ext)
+
     def job_dict(self, job) -> dict:
         payload = job.to_dict(queue_position=self.pool.queue_position(job))
         if self.forgebase.enabled:
@@ -175,13 +327,18 @@ class ConverterService:
         return payload
 
 
-def _parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+def _parse_multipart_multi(body: bytes, content_type: str):
+    """Multipart parse keeping repeated file fields, in upload order.
+
+    Returns (fields, [(field, filename, bytes), ...]). Merge uploads
+    send several parts all named 'files'; a dict would keep only one.
+    """
     match = re.search(r"boundary=([^;]+)", content_type)
     if not match:
         raise ConversionError("multipart/form-data without boundary")
     boundary = match.group(1).strip().strip('"').encode()
     fields: dict[str, str] = {}
-    files: dict[str, tuple[str, bytes]] = {}
+    files: list[tuple[str, str, bytes]] = []
     for part in body.split(b"--" + boundary):
         if not part or part in (b"--", b"--\r\n", b"\r\n"):
             continue
@@ -196,10 +353,20 @@ def _parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], di
         name = name_match.group(1)
         filename_match = re.search(r'filename="([^"]*)"', disposition)
         if filename_match and filename_match.group(1):
-            files[name] = (filename_match.group(1), payload)
+            files.append((name, filename_match.group(1), payload))
         else:
             fields[name] = payload.decode("utf-8", errors="replace")
     return fields, files
+
+
+def _parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+    fields, uploads = _parse_multipart_multi(body, content_type)
+    return fields, {field: (name, content)
+                    for field, name, content in uploads}
+
+
+class _PdfToolDone(Exception):
+    """Internal control flow: a /pdf/* tool finished inside do_POST."""
 
 
 def make_handler(service: ConverterService):
@@ -296,6 +463,8 @@ def make_handler(service: ConverterService):
                     "active": stats["active"],
                     "queued": stats["queued"],
                     "audio_video_supported": False,
+                    "pdf_tools": ["merge", "split", "extract", "rotate",
+                                  "remove-pages", "info"],
                     "auth_required": bool(API_KEYS),
                     "limits": service.admission.status(),
                     "forgebase": service.forgebase.status(),
@@ -342,7 +511,8 @@ def make_handler(service: ConverterService):
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            if path not in ("/convert", "/jobs"):
+            if path not in ("/convert", "/jobs", "/pdf/merge", "/pdf/split",
+                            "/pdf/rotate", "/pdf/remove-pages", "/pdf/info"):
                 self._send_json({"error": "not found"}, 404)
                 return
             if not self._authorized():
@@ -364,16 +534,29 @@ def make_handler(service: ConverterService):
             client_ip = self._client_ip()
             stats = service.pool.stats()
             admitted, reason, retry_after = service.admission.reserve(
-                client_ip, inflight_jobs=stats["queued"] + stats["active"])
+                client_ip,
+                inflight_jobs=stats["queued"] + stats["active"]
+                + service.pdf_active)
             if not admitted:
                 self._send_json({"error": reason}, 429,
                                 headers={"Retry-After": retry_after})
                 return
             job_created = False
+            pdf_result = None
             try:
                 body = self.rfile.read(length)
                 query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
                 content_type = self.headers.get("Content-Type", "")
+                if path.startswith("/pdf/"):
+                    if not content_type.startswith("multipart/form-data"):
+                        raise ConversionError(
+                            "PDF tools need multipart/form-data uploads")
+                    fields, uploads = _parse_multipart_multi(body, content_type)
+                    pdf_result = service.pdf_tool(
+                        path, uploads, {**query, **fields})
+                    # Synchronous tool: the admission slot is released
+                    # by the finally below, like a pre-job failure.
+                    raise _PdfToolDone
                 if content_type.startswith("multipart/form-data"):
                     fields, files = _parse_multipart(body, content_type)
                     if "file" not in files:
@@ -397,6 +580,8 @@ def make_handler(service: ConverterService):
                                      wait=(path == "/convert"),
                                      client_ip=client_ip)
                 job_created = True
+            except _PdfToolDone:
+                pass
             except ConversionError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
@@ -407,7 +592,13 @@ def make_handler(service: ConverterService):
                 if not job_created:
                     service.admission.release(client_ip)
 
-            if path == "/jobs":
+            if pdf_result is not None:
+                kind, payload, result_path, download, ext = pdf_result
+                if kind == "json":
+                    self._send_json(payload)
+                else:
+                    self._send_file(result_path, download, ext, job=payload)
+            elif path == "/jobs":
                 self._send_json(service.job_dict(job), 202)
             elif job.status == "done":
                 self._send_file(job.target_path, job.target_path.name,
